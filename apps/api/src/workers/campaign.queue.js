@@ -180,7 +180,7 @@ export function startCampaignWorker() {
       } else if (channel === 'sms') {
         // ── SMS via Android Gateway (round-robin) ────────────────────
         const account = await pickSmsAccount(campaign.client_id)
-        if (!account) throw new Error('No hay cuentas SMS disponibles con cuota')
+        if (!account) throw new Error('No hay cuentas SMS de tipo Campaña disponibles con cuota (revisa horario, conexión y límite diario)')
         messageId = await sendSms({ campaign, contact: sendContact, account })
         accountId = account.id
 

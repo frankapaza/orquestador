@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { sql } from '../../lib/db.js'
 import { parseFile } from './import.service.js'
 import { pickEmailAccount } from '../sending/smtp.sender.js'
-import { splitPhone, fullPhone } from '../../lib/phone.js'
+import { splitPhone, fullPhone, canonicalPhone } from '../../lib/phone.js'
 import nodemailer from 'nodemailer'
 
 // Convierte el HTML de un correo a texto plano corto para mostrar en el timeline.
@@ -84,6 +84,26 @@ async function upsertContactsByEmail(clientId, listId, rows) {
     await sql`INSERT INTO list_members (list_id, contact_id) VALUES (${listId}, ${contactId}) ON CONFLICT DO NOTHING`
   }
   return deduped.length
+}
+
+// Filtro de búsqueda de contactos por documento / nombre / teléfono / correo.
+// Lo usan el hub global y la vista de una lista (búsqueda en el servidor, sobre
+// TODOS los contactos y no solo la página cargada). Espera el alias "c" = contacts.
+function contactSearchFilter(rawQ) {
+  const q = String(rawQ ?? '').trim()
+  if (!q) return sql``
+  const term   = `%${q}%`
+  const digits = q.replace(/\D/g, '')
+  return sql`AND (
+    c.document ILIKE ${term}
+    OR c.first_name ILIKE ${term}
+    OR c.last_name  ILIKE ${term}
+    OR (COALESCE(c.first_name,'') || ' ' || COALESCE(c.last_name,'')) ILIKE ${term}
+    OR EXISTS (SELECT 1 FROM contact_phones p WHERE p.contact_id = c.id
+               AND (p.phone ILIKE ${term}
+                    ${digits.length >= 3 ? sql`OR regexp_replace(COALESCE(p.phone_dial,'') || p.phone, '\D', '', 'g') ILIKE ${'%' + digits + '%'}` : sql``}))
+    OR EXISTS (SELECT 1 FROM contact_emails e WHERE e.contact_id = c.id AND e.email ILIKE ${term})
+  )`
 }
 
 export async function contactsRoutes(fastify) {
@@ -181,6 +201,50 @@ export async function contactsRoutes(fastify) {
     return reply.code(201).send(contact)
   })
 
+  // Editar los datos de identidad del contacto (documento, nombre, apellido).
+  // Teléfonos y correos tienen sus propias rutas. El documento sigue siendo único
+  // por cliente: si ya lo tiene OTRO contacto se rechaza (no se fusionan en silencio).
+  fastify.patch('/contacts/:id', auth, async (req, reply) => {
+    const parsed = z.object({
+      document:   z.string().trim().min(3, 'El documento debe tener al menos 3 caracteres').max(30, 'El documento es demasiado largo').optional(),
+      first_name: z.string().trim().max(100, 'El nombre es demasiado largo').nullable().optional(),
+      last_name:  z.string().trim().max(100, 'El apellido es demasiado largo').nullable().optional(),
+    }).safeParse(req.body ?? {})
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Datos inválidos' })
+    const body = parsed.data
+
+    const clientId = req.user.sub
+    const [current] = await sql`SELECT id FROM contacts WHERE id = ${req.params.id} AND client_id = ${clientId}`
+    if (!current) return reply.code(404).send({ error: 'Contacto no encontrado' })
+
+    if (body.document) {
+      const [dup] = await sql`
+        SELECT id FROM contacts
+        WHERE client_id = ${clientId} AND document = ${body.document} AND id <> ${req.params.id}
+        LIMIT 1
+      `
+      if (dup) return reply.code(409).send({ error: 'Ya existe otro contacto con ese documento' })
+    }
+
+    // Solo se actualizan los campos enviados; '' en nombre/apellido lo deja vacío.
+    const has = k => Object.prototype.hasOwnProperty.call(body, k)
+    const clean = v => (v == null || v === '' ? null : v)
+    try {
+      const [updated] = await sql`
+        UPDATE contacts SET
+          document   = ${has('document')   ? body.document : sql`document`},
+          first_name = ${has('first_name') ? clean(body.first_name) : sql`first_name`},
+          last_name  = ${has('last_name')  ? clean(body.last_name)  : sql`last_name`}
+        WHERE id = ${req.params.id} AND client_id = ${clientId}
+        RETURNING *
+      `
+      return updated
+    } catch (err) {
+      if (err.code === '23505') return reply.code(409).send({ error: 'Ya existe otro contacto con ese documento' })
+      throw err
+    }
+  })
+
   // Hub GLOBAL de contactos: buscar por documento / nombre / teléfono / correo,
   // independiente de la lista. Un contacto = una fila (identidad por documento).
   fastify.get('/contacts', auth, async (req) => {
@@ -190,20 +254,7 @@ export async function contactsRoutes(fastify) {
     const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit ?? '30') || 30))
     const offset = (page - 1) * limit
 
-    const term   = `%${q}%`
-    const digits = q.replace(/\D/g, '')
-    const filter = q
-      ? sql`AND (
-          c.document ILIKE ${term}
-          OR c.first_name ILIKE ${term}
-          OR c.last_name  ILIKE ${term}
-          OR (COALESCE(c.first_name,'') || ' ' || COALESCE(c.last_name,'')) ILIKE ${term}
-          OR EXISTS (SELECT 1 FROM contact_phones p WHERE p.contact_id = c.id
-                     AND (p.phone ILIKE ${term}
-                          ${digits.length >= 3 ? sql`OR regexp_replace(COALESCE(p.phone_dial,'') || p.phone, '\D', '', 'g') ILIKE ${'%' + digits + '%'}` : sql``}))
-          OR EXISTS (SELECT 1 FROM contact_emails e WHERE e.contact_id = c.id AND e.email ILIKE ${term})
-        )`
-      : sql``
+    const filter = contactSearchFilter(q)
 
     const contacts = await sql`
       SELECT c.id, c.document, c.first_name, c.last_name, c.created_at,
@@ -224,8 +275,10 @@ export async function contactsRoutes(fastify) {
   })
 
   fastify.get('/lists/:listId/contacts', auth, async (req, reply) => {
-    const { page = 1, limit = 50 } = req.query
+    const page   = Math.max(1, parseInt(req.query.page ?? '1') || 1)
+    const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit ?? '50') || 50))
     const offset = (page - 1) * limit
+    const filter = contactSearchFilter(req.query.q)
 
     const [list] = await sql`SELECT id FROM contact_lists WHERE id = ${req.params.listId} AND client_id = ${req.user.sub}`
     if (!list) return reply.code(404).send({ error: 'Lista no encontrada' })
@@ -237,13 +290,16 @@ export async function contactsRoutes(fastify) {
       JOIN contacts c ON c.id = lm.contact_id
       LEFT JOIN contact_phones cp ON cp.contact_id = c.id AND cp.is_primary = true
       LEFT JOIN contact_emails ce ON ce.contact_id = c.id AND ce.is_primary = true
-      WHERE lm.list_id = ${req.params.listId}
+      WHERE lm.list_id = ${req.params.listId} ${filter}
       ORDER BY lm.added_at DESC
       LIMIT ${limit} OFFSET ${offset}
     `
-    const [{ count }] = await sql`SELECT COUNT(*) FROM list_members WHERE list_id = ${req.params.listId}`
+    const [{ count }] = await sql`
+      SELECT COUNT(*) FROM list_members lm JOIN contacts c ON c.id = lm.contact_id
+      WHERE lm.list_id = ${req.params.listId} ${filter}
+    `
 
-    return { contacts, total: parseInt(count), page: parseInt(page), limit: parseInt(limit) }
+    return { contacts, total: parseInt(count), page, limit }
   })
 
   fastify.post('/lists/:listId/contacts', auth, async (req, reply) => {
@@ -479,14 +535,28 @@ export async function contactsRoutes(fastify) {
       emails,
       lists: listRows.map(l => ({ id: l.id, name: l.name })),
     }
-    // Números completos (E.164) de TODOS los teléfonos del contacto, para emparejar mensajes.
-    const phoneNumbers = phones.map(fullPhone).filter(Boolean)
-    const hasPhones    = phoneNumbers.length > 0
+    // Teléfonos del contacto en formato canónico (+E.164), el MISMO con el que se
+    // guardan las conversaciones (conversations.contact_phone). Los mensajes se
+    // emparejan por su conversación y no por from/to_number, porque esos campos se
+    // guardan con el formato que llegó (51..., +51..., con o sin espacios) y una
+    // comparación exacta dejaba mensajes fuera del 360.
+    // canonToDisplay: canónico → número tal como lo muestra la ficha (dial + nacional),
+    // para que el filtro "ver solo este número" del front compare sin normalizar.
+    const canonToDisplay = new Map()
+    for (const p of phones) {
+      const display = fullPhone(p)
+      if (!display) continue
+      canonToDisplay.set(canonicalPhone(display), display)
+    }
+    const phoneCanons = [...canonToDisplay.keys()]
+    const hasPhones   = phoneCanons.length > 0
+    const matchPhone  = raw => (raw ? canonToDisplay.get(canonicalPhone(raw)) ?? null : null)
     // TODOS los correos del contacto, para emparejar actividad de email.
     const emailAddrs = [...new Set(emails.map(e => e.email).filter(Boolean))]
     const hasEmails  = emailAddrs.length > 0
 
-    // Estadísticas email (campañas + correos individuales)
+    // Estadísticas email (campañas de EMAIL + correos individuales). campaign_jobs
+    // guarda también los envíos de campañas WhatsApp/SMS: se filtra por canal.
     const [emailStats] = await sql`
       SELECT
         COUNT(*)                                       AS total_sent,
@@ -494,6 +564,7 @@ export async function contactsRoutes(fastify) {
         COUNT(*) FILTER (WHERE status = 'failed')      AS failed
       FROM campaign_jobs
       WHERE contact_id = ${req.params.id}
+        AND COALESCE(channel, 'email') = 'email'
     `
     const [txEmailStats] = await sql`
       SELECT
@@ -519,8 +590,25 @@ export async function contactsRoutes(fastify) {
       )
     ` : [{ opens: 0, clicks: 0 }]
 
+    // Mensajes WA/SMS del contacto = los de sus conversaciones (por teléfono canónico).
+    const contactConvs = hasPhones
+      ? sql`SELECT id FROM conversations WHERE client_id = ${clientId} AND is_group = false AND contact_phone IN ${sql(phoneCanons)}`
+      : null
+
+    // Envíos de campañas WhatsApp/SMS que NO quedaron como mensaje de conversación
+    // (campañas sin asistente IA y todas las de SMS solo dejan su campaign_job). Los
+    // que sí quedaron (campaña IA) se excluyen por external_id para no contarlos dos veces.
+    const campaignMsgWhere = sql`
+      cj.contact_id = ${req.params.id}
+        AND cj.channel IN ('whatsapp', 'sms')
+        AND cj.status IN ('sent', 'failed', 'invalid')
+        AND NOT (cj.message_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM messages mx WHERE mx.client_id = ${clientId} AND mx.external_id = cj.message_id
+        ))
+    `
+
     // Estadísticas mensajes (WA + SMS) — de TODOS los teléfonos del contacto
-    const [msgStats] = hasPhones ? await sql`
+    const [convStats] = hasPhones ? await sql`
       SELECT
         COUNT(*)                                              AS total,
         COUNT(*) FILTER (WHERE direction = 'outbound')        AS sent,
@@ -529,8 +617,24 @@ export async function contactsRoutes(fastify) {
         COUNT(*) FILTER (WHERE channel = 'sms')               AS sms
       FROM messages
       WHERE client_id = ${clientId}
-        AND (from_number IN ${sql(phoneNumbers)} OR to_number IN ${sql(phoneNumbers)})
+        AND conversation_id IN (${contactConvs})
     ` : [{ total: 0, sent: 0, received: 0, whatsapp: 0, sms: 0 }]
+    // Solo los envíos efectivos de campaña suman (los fallidos se ven en el timeline).
+    const [jobStats] = await sql`
+      SELECT
+        COUNT(*) FILTER (WHERE cj.status = 'sent')                              AS sent,
+        COUNT(*) FILTER (WHERE cj.status = 'sent' AND cj.channel = 'whatsapp')  AS whatsapp,
+        COUNT(*) FILTER (WHERE cj.status = 'sent' AND cj.channel = 'sms')       AS sms
+      FROM campaign_jobs cj
+      WHERE ${campaignMsgWhere}
+    `
+    const msgStats = {
+      total:    Number(convStats.total)    + Number(jobStats.sent),
+      sent:     Number(convStats.sent)     + Number(jobStats.sent),
+      received: Number(convStats.received),
+      whatsapp: Number(convStats.whatsapp) + Number(jobStats.whatsapp),
+      sms:      Number(convStats.sms)      + Number(jobStats.sms),
+    }
 
     // Timeline: emails + eventos + mensajes (cronológico)
     const emailEvents = hasEmails ? await sql`
@@ -546,6 +650,7 @@ export async function contactsRoutes(fastify) {
       FROM campaign_jobs cj
       JOIN campaigns camp ON camp.id = cj.campaign_id
       WHERE cj.contact_id = ${req.params.id}
+        AND COALESCE(cj.channel, 'email') = 'email'
         AND cj.sent_at IS NOT NULL
     ` : []
 
@@ -629,29 +734,80 @@ export async function contactsRoutes(fastify) {
         m.direction,
         CASE m.direction WHEN 'inbound' THEN 'msg_received' ELSE 'msg_sent' END AS event_type,
         m.created_at,
-        camp.name AS reference,
+        -- El saludo de una campaña IA se guarda sin campaign_id: se recupera la
+        -- campaña por su campaign_job (mismo external_id).
+        COALESCE(camp.name, (
+          SELECT c2.name FROM campaign_jobs cj2 JOIN campaigns c2 ON c2.id = cj2.campaign_id
+          WHERE m.direction = 'outbound' AND m.external_id IS NOT NULL AND cj2.message_id = m.external_id
+          LIMIT 1
+        )) AS reference,
         m.body,
         m.status,
         m.from_number,
         m.to_number,
+        m.media_type,
+        m.media_caption,
         m.campaign_id,
+        conv.id                                    AS conversation_id,
+        conv.contact_phone                         AS contact_phone,
         conv.account_id                            AS account_id,
         conv.account_type                          AS account_type,
         COALESCE(wa.name, sa.name)                 AS account_name,
-        COALESCE(wa.phone_number, sa.phone_number) AS account_phone
+        COALESCE(wa.phone_number, sa.phone_number) AS account_phone,
+        -- Quién lo envió: el asesor (sent_by_*) o el origen (sent_via: admin, api,
+        -- device, assistant, campaign).
+        m.sent_by_member_id,
+        COALESCE(sb.name, CASE WHEN m.sent_via = 'admin' THEN cl.name END) AS sent_by_name,
+        m.sent_via
       FROM messages m
+      LEFT JOIN client_members   sb   ON sb.id = m.sent_by_member_id
+      LEFT JOIN clients          cl   ON cl.id = m.client_id AND m.sent_via = 'admin'
       LEFT JOIN campaigns        camp ON camp.id = m.campaign_id
       LEFT JOIN conversations    conv ON conv.id = m.conversation_id
       LEFT JOIN whatsapp_accounts wa  ON wa.id = conv.account_id AND conv.account_type = 'whatsapp'
       LEFT JOIN sms_accounts      sa  ON sa.id = conv.account_id AND conv.account_type = 'sms'
       WHERE m.client_id = ${clientId}
-        AND (m.from_number IN ${sql(phoneNumbers)} OR m.to_number IN ${sql(phoneNumbers)})
+        AND m.conversation_id IN (${contactConvs})
       ORDER BY m.created_at DESC
       LIMIT 100
     ` : []
 
+    // Envíos de campañas WhatsApp/SMS sin mensaje de conversación (ver campaignMsgWhere).
+    // El texto final no se guarda (se resuelve con las variables al enviar), así que
+    // el evento muestra la campaña, el número y el estado; si falló, el motivo.
+    const campaignMsgEvents = await sql`
+      SELECT
+        cj.channel,
+        'outbound' AS direction,
+        'msg_sent' AS event_type,
+        COALESCE(cj.sent_at, cj.created_at)        AS created_at,
+        camp.name                                  AS reference,
+        NULL                                       AS body,
+        cj.status,
+        cj.error_message,
+        NULL                                       AS from_number,
+        cj.phone_number                            AS to_number,
+        cj.campaign_id,
+        cj.account_id,
+        cj.channel                                 AS account_type,
+        COALESCE(wa.name, sa.name)                 AS account_name,
+        COALESCE(wa.phone_number, sa.phone_number) AS account_phone
+      FROM campaign_jobs cj
+      JOIN campaigns camp ON camp.id = cj.campaign_id
+      LEFT JOIN whatsapp_accounts wa ON wa.id = cj.account_id AND cj.channel = 'whatsapp'
+      LEFT JOIN sms_accounts      sa ON sa.id = cj.account_id AND cj.channel = 'sms'
+      WHERE ${campaignMsgWhere}
+      ORDER BY 4 DESC
+      LIMIT 100
+    `
+
+    // Cada evento WA/SMS lleva match_phone: el teléfono del contacto al que pertenece,
+    // tal como lo muestra la ficha → el filtro por número del front es una comparación simple.
+    for (const ev of msgEvents) ev.match_phone = matchPhone(ev.contact_phone)
+    for (const ev of campaignMsgEvents) ev.match_phone = matchPhone(ev.to_number)
+
     // Unir y ordenar cronológicamente
-    const timeline = [...emailEvents, ...txEmailEvents, ...inboundEmailEvents, ...trackEvents, ...msgEvents]
+    const timeline = [...emailEvents, ...txEmailEvents, ...inboundEmailEvents, ...trackEvents, ...msgEvents, ...campaignMsgEvents]
       .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
 
     return {

@@ -31,6 +31,7 @@ import { webhookSubscriptionsRoutes } from './modules/webhook-subscriptions/webh
 import { templatesRoutes } from './modules/templates/templates.routes.js'
 import { docsRoutes }      from './modules/docs/docs.routes.js'
 import eventsRoutes        from './modules/events/events.routes.js'
+import { integracionRoutes } from './modules/integracion/integracion.routes.js'
 import { startCampaignWorker, enqueueCampaign } from './workers/campaign.queue.js'
 import { baileysManager } from './modules/whatsapp/baileys.manager.js'
 import { imapManager } from './modules/email/imap.manager.js'
@@ -47,6 +48,26 @@ const fastify = Fastify({
     transport: env.NODE_ENV !== 'production' ? { target: 'pino-pretty' } : undefined,
   },
   bodyLimit: 5 * 1024 * 1024,
+})
+
+// Errores de datos de entrada → 400 con un mensaje claro (antes salían como 500).
+// - ZodError: validación de body/query (z.parse en las rutas).
+// - 22P02: Postgres no pudo convertir un valor (p. ej. un id que no es UUID).
+// El resto conserva el comportamiento por defecto de Fastify.
+fastify.setErrorHandler((err, req, reply) => {
+  if (err?.name === 'ZodError' && Array.isArray(err.issues)) {
+    const i = err.issues[0]
+    const campo = i?.path?.length ? `${i.path.join('.')}: ` : ''
+    return reply.code(400).send({ error: `${campo}${i?.message ?? 'Datos inválidos'}`, issues: err.issues })
+  }
+  if (err?.code === '22P02') {
+    return reply.code(400).send({ error: 'Identificador o valor con formato inválido' })
+  }
+  const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500
+  if (status >= 500) req.log.error({ err }, 'Error no controlado')
+  return reply.code(status).send({
+    error: status >= 500 ? 'Error interno del servidor' : (err.message || 'Solicitud inválida'),
+  })
 })
 
 // Servir archivos subidos (imágenes, documentos, audio)
@@ -81,6 +102,7 @@ fastify.register(webhookSubscriptionsRoutes, { prefix: API_PREFIX })
 fastify.register(templatesRoutes,           { prefix: API_PREFIX })
 fastify.register(docsRoutes,               { prefix: API_PREFIX })
 fastify.register(eventsRoutes,             { prefix: API_PREFIX })
+fastify.register(integracionRoutes,        { prefix: API_PREFIX })
 
 // Tracking, webhooks y canales entrantes (URLs públicas sin versión)
 fastify.register(trackingRoutes)
@@ -95,8 +117,21 @@ fastify.get('/health', async () => ({ status: 'ok', env: env.NODE_ENV }))
 // WhatsApp del servidor. Quitar el flag para tener el comportamiento completo.
 const WORKERS_DISABLED = process.env.DISABLE_WORKERS === 'true'
 
+// Solo para desarrollo local: con los workers desactivados, BAILEYS_AUTOSTART=true
+// reconecta al arrancar los teléfonos YA vinculados (sin esto, cada reinicio de
+// la API deja el WhatsApp desconectado hasta pulsar "Reconectar"). No activa
+// campañas, calentamiento ni crons. En producción no se usa: allí los workers
+// están activos y initAll() corre siempre (bloque de abajo, sin cambios).
+const BAILEYS_AUTOSTART = process.env.BAILEYS_AUTOSTART === 'true'
+
 if (WORKERS_DISABLED) {
   fastify.log.warn('[Worker] DISABLE_WORKERS=true → worker de campanas, cron y Baileys DESACTIVADOS (modo solo lectura/API)')
+  if (BAILEYS_AUTOSTART) {
+    fastify.log.warn('[Baileys] BAILEYS_AUTOSTART=true → se reconectan los teléfonos ya vinculados (solo sesiones, sin campañas ni crons)')
+    setTimeout(() => {
+      baileysManager.initAll({ onlyLinked: true }).catch(err => fastify.log.error({ err }, '[Baileys] Error al inicializar sesiones'))
+    }, 3000)
+  }
 } else {
   // Iniciar worker de envio
   startCampaignWorker()
@@ -197,7 +232,12 @@ if (WORKERS_DISABLED) {
   cron.schedule('0 0 * * *', async () => {
     try {
       const result = await sql`UPDATE email_accounts SET sent_today = 0`
-      fastify.log.info(`[Cron] Contadores diarios reseteados: ${result.count} cuentas`)
+      // WhatsApp y SMS también tienen tope diario (las campañas solo usan números
+      // con sent_today < daily_limit). Sin este reinicio el número quedaba fuera
+      // para siempre al llegar a su límite.
+      const wa  = await sql`UPDATE whatsapp_accounts SET sent_today = 0 WHERE sent_today <> 0`
+      const sms = await sql`UPDATE sms_accounts SET sent_today = 0 WHERE sent_today <> 0`
+      fastify.log.info(`[Cron] Contadores diarios reseteados: ${result.count} email, ${wa.count} WhatsApp, ${sms.count} SMS`)
       // Retención del chat de warmup: borrar mensajes de más de 7 días.
       const del = await sql`DELETE FROM warmup_messages WHERE created_at < now() - interval '7 days'`
       fastify.log.info(`[Cron] Mensajes de warmup purgados: ${del.count}`)

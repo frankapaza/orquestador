@@ -47,13 +47,16 @@ export async function pickWhatsappAccount(clientId, { assistantId = null, accoun
   return accounts.find(isWithinActiveHours) ?? null
 }
 
-export async function pickSmsAccount(clientId) {
+// Las campañas solo usan números SMS de tipo Campaña (los Individuales son para
+// conversaciones 1 a 1 del Inbox), igual que en WhatsApp.
+export async function pickSmsAccount(clientId, { role = 'campaign' } = {}) {
   const accounts = await sql`
     SELECT * FROM sms_accounts
     WHERE client_id = ${clientId}
       AND is_active = true
       AND is_online = true
       AND sent_today < daily_limit
+      ${role ? sql`AND COALESCE(role, 'campaign') = ${role}` : sql``}
     ORDER BY (sent_today::float / daily_limit) ASC
   `
   return accounts.find(isWithinActiveHours) ?? null
@@ -141,7 +144,7 @@ export async function sendWhatsapp({ campaign, contact, account, jid = null }) {
       `
       await saveMessage({
         clientId: campaign.client_id, conversationId: conv.id, channel: 'whatsapp',
-        direction: 'outbound', to: phone, body, externalId: messageId, status: 'sent',
+        direction: 'outbound', to: phone, body, externalId: messageId, status: 'sent', sentVia: 'campaign',
       })
     } catch (e) {
       console.error('[Campaign][WA] registrar saludo en conversación:', e.message)

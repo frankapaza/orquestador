@@ -3,6 +3,8 @@ import { baileysManager } from '../whatsapp/baileys.manager.js'
 import { resolveAiSettings } from '../whatsapp/warmup/ai.generator.js'
 import { isActiveNow } from '../whatsapp/warmup/warmup.service.js'
 import { resolveVars, extractVars } from './assistant.vars.js'
+import { applyPendingStatus } from '../channels/message.service.js'
+import { bus } from '../../lib/eventBus.js'
 
 // Valores que NO son datos reales: relleno de plantilla, vacíos, "no aplica".
 // Se tratan como DESCONOCIDO para que la IA no los repita ni construya sobre ellos.
@@ -222,14 +224,23 @@ export async function handleAssistantInbound({ instanceName, accountId, clientId
     // desde el teléfono físico, NO los enviados por API como este. Sin este registro
     // el catch-up cree que el entrante sigue sin responder y re-contesta EN LOOP, y
     // el inbox no muestra las respuestas del asistente.
-    await sql`
+    const [msg] = await sql`
       INSERT INTO messages
-        (client_id, conversation_id, channel, direction, from_number, to_number, body, external_id, status, sent_at)
+        (client_id, conversation_id, channel, direction, from_number, to_number, body, external_id, status, sent_at, sent_via)
       VALUES
         (${clientId}, ${conversationId}, 'whatsapp', 'outbound', NULL,
-         ${conv?.contact_phone ?? contactPhone}, ${reply}, ${externalId}, 'sent', now())
+         ${conv?.contact_phone ?? contactPhone}, ${reply}, ${externalId}, 'sent', now(), 'assistant')
+      RETURNING *
     `
     await sql`UPDATE conversations SET last_message_at = now() WHERE id = ${conversationId}`
+    // ✓✓ que llegó antes del INSERT + aviso en vivo al Inbox (la respuesta de la IA
+    // aparece sin recargar, con su check sincronizado).
+    if (externalId) {
+      await applyPendingStatus(clientId, externalId).catch(() => {})
+      const [fresh] = await sql`SELECT status, delivered_at, read_at FROM messages WHERE id = ${msg.id}`
+      if (fresh) Object.assign(msg, fresh)
+    }
+    bus.emit(clientId, { type: 'message:new', conversation_id: conversationId, message: msg, channel: 'whatsapp' })
   } catch (e) {
     console.error(`[Assistant][${instanceName}] registro/envío:`, e.message)
   }

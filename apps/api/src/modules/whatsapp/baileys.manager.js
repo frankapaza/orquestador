@@ -15,6 +15,7 @@ import { mkdirSync, existsSync, rmSync, readFileSync, writeFileSync } from 'fs'
 import crypto from 'crypto'
 import pino from 'pino'
 import { sql } from '../../lib/db.js'
+import { env } from '../../config/env.js'
 import { processIncoming, processOutgoingFromDevice, updateMessageStatus } from '../channels/message.service.js'
 import { bus } from '../../lib/eventBus.js'
 import { internalAccountsByPhone, recordWarmupReceived } from './warmup/warmup.service.js'
@@ -56,30 +57,75 @@ async function saveIncomingMedia(m, sock, silentLog) {
   let mimetype  = null
 
   if      (m.message?.imageMessage)    { mediaType = 'image';    mimetype = m.message.imageMessage.mimetype }
-  else if (m.message?.stickerMessage)  { mediaType = 'image';    mimetype = m.message.stickerMessage.mimetype }
+  else if (m.message?.stickerMessage)  { mediaType = 'sticker';  mimetype = m.message.stickerMessage.mimetype ?? 'image/webp' }
   else if (m.message?.videoMessage)    { mediaType = 'video';    mimetype = m.message.videoMessage.mimetype }
   else if (m.message?.audioMessage)    { mediaType = 'audio';    mimetype = m.message.audioMessage.mimetype }
   else if (m.message?.documentMessage) { mediaType = 'document'; mimetype = m.message.documentMessage.mimetype }
 
   if (!mediaType) return { mediaUrl: null, mediaType: null }
 
-  try {
-    const buffer   = await downloadMediaMessage(m, 'buffer', {}, { logger: silentLog, reuploadRequest: sock.updateMediaMessage })
-    const ext      = MIME_TO_EXT[mimetype?.split(';')[0]?.trim()] ?? '.bin'
-    const fileName = `${crypto.randomUUID()}${ext}`
-    writeFileSync(join(UPLOADS_DIR, fileName), buffer)
-    const baseUrl  = process.env.TRACKING_BASE_URL ?? 'http://localhost:3002'
-    return { mediaUrl: `${baseUrl}/uploads/${fileName}`, mediaType }
-  } catch (err) {
-    console.error('[Baileys] Error descargando media:', err.message)
-    return { mediaUrl: null, mediaType }
+  // La descarga desde el CDN de WhatsApp a veces falla de forma puntual
+  // ("fetch failed"): se reintenta antes de rendirse (1 s, 3 s).
+  // Además, Baileys arma la URL con el host que trae el propio mensaje; en algunos
+  // adjuntos (p. ej. stickers) ese host no sirve el archivo y la descarga falla
+  // siempre. Desde el 2.º intento se fuerza el CDN oficial de media de WhatsApp.
+  const INTENTOS = [
+    { espera: 0,    opts: {} },
+    { espera: 1000, opts: { host: 'mmg.whatsapp.net' } },
+    { espera: 3000, opts: { host: 'mmg.whatsapp.net' } },
+  ]
+  let ultimoError = null
+  for (const { espera, opts } of INTENTOS) {
+    if (espera) await new Promise(r => setTimeout(r, espera))
+    try {
+      const buffer   = await downloadMediaMessage(m, 'buffer', opts, { logger: silentLog, reuploadRequest: sock.updateMediaMessage })
+      const ext      = MIME_TO_EXT[mimetype?.split(';')[0]?.trim()] ?? '.bin'
+      const fileName = `${crypto.randomUUID()}${ext}`
+      writeFileSync(join(UPLOADS_DIR, fileName), buffer)
+      // URL pública desde la configuración central (TRACKING_BASE_URL del .env del
+      // servidor); nada fijo en el código. Sin barra final para no duplicar '/'.
+      const baseUrl  = env.TRACKING_BASE_URL.replace(/\/+$/, '')
+      return { mediaUrl: `${baseUrl}/uploads/${fileName}`, mediaType }
+    } catch (err) {
+      ultimoError = err
+    }
   }
+  // "fetch failed" no dice nada por sí solo: se registra la causa real (código de
+  // red, host) para poder diagnosticar.
+  const causa = ultimoError?.cause
+  const contenido = m.message?.[`${mediaType === 'document' ? 'document' : mediaType}Message`]
+  let hostMsg = ''
+  try { hostMsg = contenido?.url ? new URL(contenido.url).host : '' } catch {}
+  console.error('[Baileys] Error descargando media (tras reintentos):', ultimoError?.message,
+    causa ? `| causa: ${causa.code ?? ''} ${causa.message ?? ''}`.trim() : '',
+    `| tipo: ${mediaType}`, hostMsg ? `| host del mensaje: ${hostMsg}` : '')
+  return { mediaUrl: null, mediaType }
 }
 
 const silentLogger = pino({ level: 'silent' })
 
 // Navegadores conocidos que WhatsApp acepta bien
 const WA_BROWSER = ['Ubuntu', 'Chrome', '22.0.0.75']
+
+
+// Documentos salientes: tipo MIME por extensión (con application/octet-stream el
+// celular del cliente no sabe con qué abrir el PDF) y nombre con su extensión.
+const MIME_POR_EXT = {
+  pdf: 'application/pdf', doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  txt: 'text/plain', xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+}
+function extDe(url) {
+  const m = String(url ?? '').split('?')[0].match(/\.([a-z0-9]{1,5})$/i)
+  return m ? m[1].toLowerCase() : ''
+}
+function mimeDe(url) { return MIME_POR_EXT[extDe(url)] ?? 'application/octet-stream' }
+function nombreArchivo(caption, url) {
+  const ext  = extDe(url)
+  const base = String(caption ?? '').trim() || 'archivo'
+  return ext && !base.toLowerCase().endsWith(`.${ext}`) ? `${base}.${ext}` : base
+}
 
 class BaileysManager {
   constructor() {
@@ -339,7 +385,11 @@ class BaileysManager {
           contactPhone = '+' + onlyDigits(remoteJid)
           contactName  = await this.groupName(sock, remoteJid)
         } else {
-          contactPhone = this.resolvePhone(remoteJid, name)
+          // Chats direccionados por LID (@lid): Baileys 7 trae el número real en
+          // key.remoteJidAlt. Usarlo evita guardar el LID como si fuera teléfono
+          // (el chat quedaría con un número falso y no se podría responder).
+          const alt = m.key.remoteJidAlt
+          contactPhone = this.resolvePhone(remoteJid.endsWith('@lid') && alt?.endsWith('@s.whatsapp.net') ? alt : remoteJid, name)
           contactName  = m.pushName ?? null
         }
         if (!contactPhone) continue
@@ -387,7 +437,7 @@ class BaileysManager {
     })
 
     // Estado de mensajes enviados — Baileys lo emite por DOS vías distintas:
-    //   1. messages.update     → trae update.status (1=ERROR 2=PENDING 3=SERVER_ACK 4=DELIVERY_ACK 5=READ 6=PLAYED)
+    //   1. messages.update     → trae update.status (enum WAProto: 0=ERROR 1=PENDING 2=SERVER_ACK 3=DELIVERY_ACK 4=READ 5=PLAYED)
     //   2. message-receipt.update → trae receipt con receiptTimestamp / readTimestamp
     // Hay que escuchar ambos porque WhatsApp Web vs WhatsApp móvil disparan
     // distintos; depende también de privacidad del contacto.
@@ -397,7 +447,8 @@ class BaileysManager {
       for (const u of updates) {
         const s = u.update?.status
         if (!s || !u.key?.id) continue
-        const mapeo = { 3: 'sent', 4: 'delivered', 5: 'read', 6: 'read' }
+        // ✓ = el servidor lo aceptó · ✓✓ = llegó al teléfono · ✓✓ azul = leído/reproducido
+        const mapeo = { 2: 'sent', 3: 'delivered', 4: 'read', 5: 'read' }
         const st = mapeo[s]
         if (!st) continue
         try { await updateMessageStatus(acc.client_id, u.key.id, st) }
@@ -531,7 +582,7 @@ class BaileysManager {
         image:    { image:    { url: mediaUrl }, caption: mediaCaption ?? '' },
         video:    { video:    { url: mediaUrl }, caption: mediaCaption ?? '' },
         audio:    { audio:    { url: mediaUrl }, mimetype: 'audio/mp4' },
-        document: { document: { url: mediaUrl }, fileName: mediaCaption ?? 'archivo', mimetype: 'application/octet-stream' },
+        document: { document: { url: mediaUrl }, fileName: nombreArchivo(mediaCaption, mediaUrl), mimetype: mimeDe(mediaUrl) },
       }
       const sent = await s.socket.sendMessage(jid, typeMap[mediaType] ?? typeMap.image)
       return { id: sent?.key?.id }
@@ -571,10 +622,16 @@ class BaileysManager {
     return { id: sent?.key?.id }
   }
 
-  async initAll() {
-    const accounts = await sql`
+  // onlyLinked: solo cuentas ya vinculadas (con credenciales guardadas en disco).
+  // Lo usa el arranque automático en local (BAILEYS_AUTOSTART) para no abrir
+  // sesiones de números nunca vinculados. Producción llama sin opciones: igual que antes.
+  async initAll({ onlyLinked = false } = {}) {
+    let accounts = await sql`
       SELECT * FROM whatsapp_accounts WHERE provider = 'baileys' AND is_active = true
     `
+    if (onlyLinked) {
+      accounts = accounts.filter(a => existsSync(join(this.sessionDir(a.instance_name), 'creds.json')))
+    }
     for (const acc of accounts) {
       this.startSession(acc).catch(e =>
         console.error(`[Baileys] Error iniciando ${acc.instance_name}:`, e.message)

@@ -7,12 +7,35 @@ function toE164(n) {
   return digits ? '+' + digits : ''
 }
 
+// Normaliza la URL del gateway. Sin esquema ("api.sms-gate.app:443", "192.168.1.50:8080")
+// fetch falla con "unknown scheme" y la cuenta queda Offline aunque el teléfono esté
+// activo. Se completa: IP / localhost / puerto distinto de 443 (gateway en la red
+// local, ej. 192.168.1.50:8080) → http; dominio público (cloud, ngrok) → https.
+export function normalizeGatewayUrl(raw) {
+  let s = String(raw ?? '').trim().replace(/\/+$/, '')
+  if (!s) return s
+  if (!/^https?:\/\//i.test(s)) {
+    const [hostPort] = s.split('/')
+    const [host, port] = hostPort.split(':')
+    const local = /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host === 'localhost' || (port && port !== '443')
+    s = `${local ? 'http' : 'https'}://${s}`
+  }
+  try {
+    const u = new URL(s)
+    // El puerto por defecto sobra (https://host:443 → https://host).
+    if ((u.protocol === 'https:' && u.port === '443') || (u.protocol === 'http:' && u.port === '80')) u.port = ''
+    return u.toString().replace(/\/+$/, '')
+  } catch {
+    return s
+  }
+}
+
 // Soporta dos modos:
 // - Cloud (api.sms-gate.app): Basic Auth, ruta /3rdparty/v1/
 // - Local (IP local):         Bearer token, ruta /api/v1/
 export class AndroidSmsAdapter {
   constructor(account) {
-    this.url    = account.gateway_url.replace(/\/$/, '')
+    this.url    = normalizeGatewayUrl(account.gateway_url)
     this.apiKey = account.api_key ?? ''
     this.isCloud = this.url.includes('api.sms-gate.app')
   }

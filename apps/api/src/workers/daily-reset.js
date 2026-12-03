@@ -6,7 +6,9 @@ import { sql } from '../lib/db.js'
 
 async function resetDailyCounters() {
   const result = await sql`UPDATE email_accounts SET sent_today = 0`
-  console.log(`[daily-reset] Contadores reseteados: ${result.count} cuentas`)
+  const wa  = await sql`UPDATE whatsapp_accounts SET sent_today = 0 WHERE sent_today <> 0`
+  const sms = await sql`UPDATE sms_accounts SET sent_today = 0 WHERE sent_today <> 0`
+  console.log(`[daily-reset] Contadores reseteados: ${result.count} email, ${wa.count} WhatsApp, ${sms.count} SMS`)
   await sql.end()
 }
 

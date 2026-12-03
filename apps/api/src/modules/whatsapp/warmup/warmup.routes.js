@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { sql } from '../../../lib/db.js'
 import { encrypt } from '../../../lib/crypto.js'
 import { baileysManager } from '../baileys.manager.js'
+import { accountScope } from '../../../lib/member-scope.js'
 import { getWarmupConfig, upsertWarmupConfig, todayLima, isActiveNow, convTargetForDay, activeElapsedFraction } from './warmup.service.js'
 import { seedWarmupCatalog } from './catalog.seed.js'
 import { recomputeRisk } from './risk.service.js'
@@ -255,7 +256,7 @@ export async function warmupRoutes(fastify) {
 
   // ── Estado del warmup por chip ────────────────────────────────────────────
   fastify.get('/whatsapp/warmup/status', { onRequest: pre }, async (req) => {
-    const memberFilter = req.user.member_id ? sql`AND wa.assigned_member_id = ${req.user.member_id}` : sql``
+    const memberFilter = accountScope(req, 'whatsapp_accounts', 'wa')
     const today = todayLima()
 
     const rows = await sql`

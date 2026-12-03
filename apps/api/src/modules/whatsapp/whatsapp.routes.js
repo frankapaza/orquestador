@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { sql } from '../../lib/db.js'
 import { EvolutionAdapter } from '../channels/adapters/evolution.adapter.js'
 import { baileysManager } from './baileys.manager.js'
+import { accountScope, assignedMembersColumns, memberIdsFromBody, membersBelongToClient, setAccountMembers } from '../../lib/member-scope.js'
 
 const createSchema = z.object({
   provider:           z.enum(['baileys', 'evolution']).default('baileys'),
@@ -14,6 +15,9 @@ const createSchema = z.object({
   active_hours_start: z.string().default('08:00'),
   active_hours_end:   z.string().default('20:00'),
   role:               z.enum(['advisor', 'campaign']).default('campaign'),
+  // Asesores asignados (un número puede tener varios). Se acepta también la forma
+  // anterior `assigned_member_id` (un solo asesor) por compatibilidad.
+  assigned_member_ids: z.array(z.string().uuid()).max(100).optional(),
   assigned_member_id: z.string().uuid().nullable().optional(),
   // Evolution API (opcionales, requeridos solo si provider=evolution)
   evolution_url:      z.string().url().optional(),
@@ -27,9 +31,7 @@ export async function whatsappRoutes(fastify) {
 
   // Listar cuentas
   fastify.get('/whatsapp/accounts', { onRequest: pre }, async (req) => {
-    const memberFilter = req.user.member_id
-      ? sql`AND wa.assigned_member_id = ${req.user.member_id}`
-      : sql``
+    const memberFilter = accountScope(req, 'whatsapp_accounts', 'wa')
 
     // Filtro opcional por rol: ?role=advisor (chat individual) | ?role=campaign (campañas)
     const roleParam = req.query?.role
@@ -45,7 +47,8 @@ export async function whatsappRoutes(fastify) {
              wa.is_connected, wa.role, wa.is_active, wa.last_used_at, wa.created_at,
              wa.assigned_member_id,
              cm.name  AS assigned_member_name,
-             cm.email AS assigned_member_email
+             cm.email AS assigned_member_email,
+             ${assignedMembersColumns('whatsapp_accounts', 'wa')}
       FROM whatsapp_accounts wa
       LEFT JOIN client_members cm ON cm.id = wa.assigned_member_id
       WHERE wa.client_id = ${req.user.sub} ${memberFilter} ${roleFilter}
@@ -96,6 +99,12 @@ export async function whatsappRoutes(fastify) {
       }
     }
 
+    // Asesores: validar ANTES de crear nada (ni la instancia remota de Evolution).
+    const memberIds = memberIdsFromBody(body) ?? []
+    if (!(await membersBelongToClient(req.user.sub, memberIds))) {
+      return reply.code(400).send({ error: 'Algún asesor seleccionado no existe' })
+    }
+
     // Para Evolution API, crear instancia en el servidor remoto
     if (body.provider === 'evolution') {
       const adapter = new EvolutionAdapter({ ...body, instance_name: body.instance_name })
@@ -104,23 +113,29 @@ export async function whatsappRoutes(fastify) {
       }
     }
 
-    const [account] = await sql`
-      INSERT INTO whatsapp_accounts
-        (client_id, name, instance_name, provider,
-         phone_number,
-         evolution_url, evolution_api_key,
-         daily_limit, delay_min, delay_max,
-         active_hours_start, active_hours_end,
-         role, assigned_member_id)
-      VALUES
-        (${req.user.sub}, ${body.name}, ${body.instance_name}, ${body.provider},
-         ${body.phone_number ?? null},
-         ${body.evolution_url ?? null}, ${body.evolution_api_key ?? null},
-         ${body.daily_limit}, ${body.delay_min}, ${body.delay_max},
-         ${body.active_hours_start}, ${body.active_hours_end},
-         ${body.role}, ${body.assigned_member_id ?? null})
-      RETURNING *
-    `
+    const account = await sql.begin(async (tx) => {
+      const [acc] = await tx`
+        INSERT INTO whatsapp_accounts
+          (client_id, name, instance_name, provider,
+           phone_number,
+           evolution_url, evolution_api_key,
+           daily_limit, delay_min, delay_max,
+           active_hours_start, active_hours_end,
+           role)
+        VALUES
+          (${req.user.sub}, ${body.name}, ${body.instance_name}, ${body.provider},
+           ${body.phone_number ?? null},
+           ${body.evolution_url ?? null}, ${body.evolution_api_key ?? null},
+           ${body.daily_limit}, ${body.delay_min}, ${body.delay_max},
+           ${body.active_hours_start}, ${body.active_hours_end},
+           ${body.role})
+        RETURNING *
+      `
+      const r = await setAccountMembers('whatsapp_accounts', req.user.sub, acc.id, memberIds, tx)
+      // Ya validado arriba; si un asesor se borró en medio, se revierte todo.
+      if (r.error) throw Object.assign(new Error('Algún asesor seleccionado no existe'), { statusCode: 400 })
+      return { ...acc, assigned_member_id: r.member_ids[0] ?? null, assigned_member_ids: r.member_ids }
+    })
 
     // Iniciar sesión Baileys automáticamente
     if (body.provider === 'baileys') {
@@ -168,14 +183,18 @@ export async function whatsappRoutes(fastify) {
   // Asignar miembro (solo admin)
   fastify.patch('/whatsapp/accounts/:id/assign', { onRequest: pre }, async (req, reply) => {
     if (req.user.member_id) return reply.code(403).send({ error: 'Solo el administrador puede asignar cuentas' })
-    const { member_id } = z.object({ member_id: z.string().uuid().nullable() }).parse(req.body)
-    const [account] = await sql`
-      UPDATE whatsapp_accounts SET assigned_member_id = ${member_id}
-      WHERE id = ${req.params.id} AND client_id = ${req.user.sub}
-      RETURNING id, name, assigned_member_id
-    `
-    if (!account) return reply.code(404).send({ error: 'Cuenta no encontrada' })
-    return account
+    // Nuevo: { member_ids: [uuid, ...] } (varios asesores; [] = sin asesor).
+    // Anterior (compatibilidad): { member_id: uuid | null }.
+    const body = z.object({
+      member_ids: z.array(z.string().uuid()).max(100).optional(),
+      member_id:  z.string().uuid().nullable().optional(),
+    }).refine(b => b.member_ids !== undefined || b.member_id !== undefined, {
+      message: 'Indica member_ids (lista de asesores)', path: ['member_ids'],
+    }).parse(req.body ?? {})
+    const r = await setAccountMembers('whatsapp_accounts', req.user.sub, req.params.id, memberIdsFromBody(body))
+    if (r.error === 'not_found') return reply.code(404).send({ error: 'Cuenta no encontrada' })
+    if (r.error) return reply.code(400).send({ error: 'Algún asesor seleccionado no existe' })
+    return { id: req.params.id, assigned_member_id: r.member_ids[0] ?? null, assigned_member_ids: r.member_ids }
   })
 
   // Eliminar
@@ -202,7 +221,7 @@ export async function whatsappRoutes(fastify) {
 
   // Solicitar código de emparejamiento por número (alternativa al QR)
   fastify.post('/whatsapp/accounts/:id/pairing-code', { onRequest: pre }, async (req, reply) => {
-    const [account] = await sql`SELECT * FROM whatsapp_accounts WHERE id = ${req.params.id} AND client_id = ${req.user.sub}`
+    const [account] = await sql`SELECT * FROM whatsapp_accounts WHERE id = ${req.params.id} AND client_id = ${req.user.sub} ${accountScope(req, 'whatsapp_accounts')}`
     if (!account) return reply.code(404).send({ error: 'Cuenta no encontrada' })
     if (account.provider !== 'baileys') return reply.code(400).send({ error: 'Solo disponible para cuentas Baileys' })
 
@@ -255,7 +274,7 @@ export async function whatsappRoutes(fastify) {
 
   // Reconectar sesión Baileys sin borrar credenciales (para cuando aparece "Sin conectar")
   fastify.post('/whatsapp/accounts/:id/reconnect', { onRequest: pre }, async (req, reply) => {
-    const [account] = await sql`SELECT * FROM whatsapp_accounts WHERE id = ${req.params.id} AND client_id = ${req.user.sub}`
+    const [account] = await sql`SELECT * FROM whatsapp_accounts WHERE id = ${req.params.id} AND client_id = ${req.user.sub} ${accountScope(req, 'whatsapp_accounts')}`
     if (!account) return reply.code(404).send({ error: 'Cuenta no encontrada' })
     if (account.provider !== 'baileys') return reply.code(400).send({ error: 'Solo para cuentas Baileys' })
 
@@ -269,7 +288,7 @@ export async function whatsappRoutes(fastify) {
 
   // Desconectar y limpiar sesión Baileys (permite re-vincular)
   fastify.post('/whatsapp/accounts/:id/disconnect', { onRequest: pre }, async (req, reply) => {
-    const [account] = await sql`SELECT * FROM whatsapp_accounts WHERE id = ${req.params.id} AND client_id = ${req.user.sub}`
+    const [account] = await sql`SELECT * FROM whatsapp_accounts WHERE id = ${req.params.id} AND client_id = ${req.user.sub} ${accountScope(req, 'whatsapp_accounts')}`
     if (!account) return reply.code(404).send({ error: 'Cuenta no encontrada' })
     if (account.provider !== 'baileys') return reply.code(400).send({ error: 'Solo para cuentas Baileys' })
 
@@ -282,9 +301,7 @@ export async function whatsappRoutes(fastify) {
   // ── QR ───────────────────────────────────────────────────────────────────────
 
   fastify.get('/whatsapp/accounts/:id/qr', { onRequest: pre }, async (req, reply) => {
-    const memberFilter = req.user.member_id
-      ? sql`AND assigned_member_id = ${req.user.member_id}`
-      : sql``
+    const memberFilter = accountScope(req, 'whatsapp_accounts')
 
     const [account] = await sql`
       SELECT * FROM whatsapp_accounts
@@ -313,9 +330,7 @@ export async function whatsappRoutes(fastify) {
 
   // Estado de conexión
   fastify.get('/whatsapp/accounts/:id/status', { onRequest: pre }, async (req, reply) => {
-    const memberFilter = req.user.member_id
-      ? sql`AND assigned_member_id = ${req.user.member_id}`
-      : sql``
+    const memberFilter = accountScope(req, 'whatsapp_accounts')
 
     const [account] = await sql`
       SELECT * FROM whatsapp_accounts
@@ -351,6 +366,7 @@ export async function whatsappRoutes(fastify) {
     const [account] = await sql`
       SELECT * FROM whatsapp_accounts
       WHERE id = ${body.account_id} AND client_id = ${req.user.sub} AND is_active = true
+        ${accountScope(req, 'whatsapp_accounts')}
     `
     if (!account) return reply.code(404).send({ error: 'Cuenta no encontrada' })
 

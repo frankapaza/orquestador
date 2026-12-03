@@ -17,5 +17,8 @@ test('canonicalPhone: idempotente (aplicar dos veces da lo mismo)', () => {
 
 test('canonicalPhone: deja intacto lo que no parece teléfono (identificador corto)', () => {
   assert.equal(canonicalPhone('123'), '123')
+  // Celular peruano sin código de país → +51 (no +966…)
+  assert.equal(canonicalPhone('966000333'), '+51966000333')
+  assert.equal(canonicalPhone('+966000333'), '+966000333')
   assert.equal(canonicalPhone(''), '')
 })

@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import { sql } from '../../lib/db.js'
 import { env } from '../../config/env.js'
-import { AndroidSmsAdapter } from '../channels/adapters/android-sms.adapter.js'
+import { AndroidSmsAdapter, normalizeGatewayUrl } from '../channels/adapters/android-sms.adapter.js'
+import { accountScope, assignedMembersColumns, memberIdsFromBody, membersBelongToClient, setAccountMembers } from '../../lib/member-scope.js'
 
 // URL pública a la que el gateway debe reenviar los SMS entrantes de esta cuenta.
 function webhookUrlFor(accountId) {
@@ -39,47 +40,124 @@ async function removeIncomingWebhook(fastify, account) {
   }
 }
 
+// Teléfono E.164 de la SIM. Perú (+51): celular de 9 dígitos que empieza con 9.
+// Otros países: 8 a 15 dígitos en total. Devuelve el mensaje de error o null.
+function errorTelefono(phone) {
+  const s = String(phone ?? '').trim()
+  if (!s || /^\+\d{1,4}$/.test(s)) return 'Ingresa el número de teléfono'
+  if (!/^\+\d+$/.test(s)) return 'Solo se permiten dígitos, sin espacios ni símbolos'
+  if (s.startsWith('+51')) {
+    const n = s.slice(3)
+    if (n.length !== 9) return 'El número de Perú debe tener 9 dígitos'
+    if (!n.startsWith('9')) return 'Los celulares de Perú empiezan con 9'
+    return null
+  }
+  const total = s.length - 1
+  if (total < 8 || total > 15) return 'Número de teléfono inválido para el país seleccionado'
+  return null
+}
+
+const HORA = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/
+const entero = (campo, min) => z.coerce.number({ invalid_type_error: `${campo} debe ser un número` })
+  .int(`${campo} debe ser un número entero`)
+  .min(min, min === 1 ? `${campo} debe ser mayor a 0` : `${campo} no puede ser negativo`)
+
 const createSchema = z.object({
-  name:               z.string().min(1),
-  phone_number:       z.string().min(1),
-  gateway_url:        z.string().url(),
+  name:               z.string({ required_error: 'Ingresa un nombre' }).trim().min(1, 'Ingresa un nombre').max(80, 'Máximo 80 caracteres'),
+  phone_number:       z.string({ required_error: 'Ingresa el número de teléfono' }).trim()
+                        .superRefine((v, ctx) => { const e = errorTelefono(v); if (e) ctx.addIssue({ code: 'custom', message: e }) }),
+  // Se completa el esquema (https:// / http://) antes de validar y guardar: z.url()
+  // aceptaba "api.sms-gate.app:443" (lo toma como esquema "api.sms-gate.app:").
+  gateway_url:        z.preprocess(normalizeGatewayUrl, z.string({ required_error: 'Ingresa la URL del gateway' })
+                        .min(1, 'Ingresa la URL del gateway')
+                        .regex(/^https?:\/\/[a-z0-9.-]+(:\d{1,5})?(\/\S*)?$/i, 'URL inválida. Ej: https://api.sms-gate.app o http://192.168.1.50:8080')),
   api_key:            z.string().optional(),
-  daily_limit:        z.number().int().positive().default(100),
-  delay_min:          z.number().int().min(0).default(5),
-  delay_max:          z.number().int().min(0).default(15),
-  active_hours_start: z.string().default('08:00'),
-  active_hours_end:   z.string().default('20:00'),
+  // Tipo de número (como WhatsApp): campaign = campañas masivas, advisor = Individual (Inbox 1 a 1).
+  role:               z.enum(['advisor', 'campaign'], { errorMap: () => ({ message: 'Elige el tipo de número' }) }).default('campaign'),
+  daily_limit:        entero('El límite diario', 1).default(100),
+  delay_min:          entero('El delay mínimo', 0).default(5),
+  delay_max:          entero('El delay máximo', 0).default(15),
+  active_hours_start: z.string().regex(HORA, 'Hora inválida').default('08:00'),
+  active_hours_end:   z.string().regex(HORA, 'Hora inválida').default('20:00'),
+  // Asesores asignados (un número puede tener varios). `assigned_member_id` (uno
+  // solo) se acepta por compatibilidad.
+  assigned_member_ids: z.array(z.string().uuid()).max(100).optional(),
   assigned_member_id: z.string().uuid().nullable().optional(),
 })
+
+// Convierte un ZodError en { campo: 'mensaje' } (primer error de cada campo).
+function erroresPorCampo(zerr) {
+  const fields = {}
+  for (const i of zerr.issues) {
+    const k = i.path[0] ?? '_'
+    if (!fields[k]) fields[k] = i.message
+  }
+  return fields
+}
+
+// Reglas entre campos + número duplicado. `v` = valores finales (en edición,
+// los actuales mezclados con los nuevos). Devuelve { campo: 'mensaje' }.
+async function validarReglasCuenta(clientId, v, excludeId = null) {
+  const fields = {}
+  if (Number(v.delay_max) < Number(v.delay_min)) fields.delay_max = 'Debe ser mayor o igual al delay mínimo'
+  const ini = String(v.active_hours_start ?? '').slice(0, 5)
+  const fin = String(v.active_hours_end ?? '').slice(0, 5)
+  if (ini && fin && fin <= ini) fields.active_hours_end = 'Debe ser posterior a la hora de inicio'
+  // La nube de SMS Gate autentica con "usuario:contraseña".
+  if (v.api_key && /sms-gate\.app/i.test(v.gateway_url ?? '') && !v.api_key.includes(':')) {
+    fields.api_key = 'Para la nube de SMS Gate usa el formato usuario:contraseña'
+  }
+  if (v.phone_number && !fields.phone_number) {
+    const [dup] = await sql`
+      SELECT name FROM sms_accounts
+      WHERE client_id = ${clientId} AND phone_number = ${v.phone_number}
+        ${excludeId ? sql`AND id <> ${excludeId}` : sql``}
+      LIMIT 1
+    `
+    if (dup) fields.phone_number = `Este número ya está registrado en "${dup.name}"`
+  }
+  return fields
+}
+
+function responderErrores(reply, fields) {
+  return reply.code(400).send({ error: 'Revisa los campos marcados', fields })
+}
 
 export async function smsRoutes(fastify) {
   const pre = [fastify.authenticate]
 
   // Listar cuentas — asesores solo ven la suya
   fastify.get('/sms/accounts', { onRequest: pre }, async (req) => {
+    // Filtro opcional por tipo: ?role=advisor (Individual) | ?role=campaign
+    const roleParam = req.query?.role
+    const roleFilter = (roleParam === 'advisor' || roleParam === 'campaign')
+      ? sql`AND COALESCE(sa.role, 'campaign') = ${roleParam}` : sql``
     const rows = req.user.member_id
       ? await sql`
           SELECT sa.id, sa.name, sa.phone_number, sa.gateway_url, sa.api_key,
                  sa.daily_limit, sa.sent_today, sa.delay_min, sa.delay_max,
                  sa.active_hours_start, sa.active_hours_end,
-                 sa.is_online, sa.is_active, sa.last_used_at, sa.created_at,
+                 sa.is_online, sa.is_active, sa.last_used_at, sa.created_at, sa.role,
                  sa.assigned_member_id
           FROM sms_accounts sa
           WHERE sa.client_id = ${req.user.sub}
-            AND sa.assigned_member_id = ${req.user.member_id}
+            ${accountScope(req, 'sms_accounts', 'sa')}
+            ${roleFilter}
           ORDER BY sa.created_at DESC
         `
       : await sql`
           SELECT sa.id, sa.name, sa.phone_number, sa.gateway_url, sa.api_key,
                  sa.daily_limit, sa.sent_today, sa.delay_min, sa.delay_max,
                  sa.active_hours_start, sa.active_hours_end,
-                 sa.is_online, sa.is_active, sa.last_used_at, sa.created_at,
+                 sa.is_online, sa.is_active, sa.last_used_at, sa.created_at, sa.role,
                  sa.assigned_member_id,
                  cm.name  AS assigned_member_name,
-                 cm.email AS assigned_member_email
+                 cm.email AS assigned_member_email,
+                 ${assignedMembersColumns('sms_accounts', 'sa')}
           FROM sms_accounts sa
           LEFT JOIN client_members cm ON cm.id = sa.assigned_member_id
           WHERE sa.client_id = ${req.user.sub}
+            ${roleFilter}
           ORDER BY sa.created_at DESC
         `
 
@@ -105,27 +183,39 @@ export async function smsRoutes(fastify) {
   // Crear cuenta
   fastify.post('/sms/accounts', { onRequest: pre }, async (req, reply) => {
     if (req.user.member_id) return reply.code(403).send({ error: 'Solo el administrador puede crear cuentas' })
-    const body = createSchema.parse(req.body)
+    const parsed = createSchema.safeParse(req.body ?? {})
+    if (!parsed.success) return responderErrores(reply, erroresPorCampo(parsed.error))
+    const body = parsed.data
+    const reglas = await validarReglasCuenta(req.user.sub, body)
+    if (Object.keys(reglas).length) return responderErrores(reply, reglas)
+    const memberIds = memberIdsFromBody(body) ?? []
+    if (!(await membersBelongToClient(req.user.sub, memberIds))) {
+      return responderErrores(reply, { assigned_member_ids: 'Algún asesor seleccionado no existe' })
+    }
 
     // Intentar ping al gateway antes de guardar
     const adapter = new AndroidSmsAdapter(body)
     let isOnline = false
     try { await adapter.ping(); isOnline = true } catch {}
 
-    const [account] = await sql`
-      INSERT INTO sms_accounts
-        (client_id, name, phone_number, gateway_url, api_key,
-         daily_limit, delay_min, delay_max, active_hours_start, active_hours_end,
-         assigned_member_id, is_online)
-      VALUES
-        (${req.user.sub}, ${body.name}, ${body.phone_number}, ${body.gateway_url},
-         ${body.api_key ?? null}, ${body.daily_limit}, ${body.delay_min}, ${body.delay_max},
-         ${body.active_hours_start}, ${body.active_hours_end},
-         ${body.assigned_member_id ?? null}, ${isOnline})
-      RETURNING id, name, phone_number, gateway_url, daily_limit, delay_min, delay_max,
-                active_hours_start, active_hours_end, is_online, is_active,
-                assigned_member_id, created_at
-    `
+    const account = await sql.begin(async (tx) => {
+      const [acc] = await tx`
+        INSERT INTO sms_accounts
+          (client_id, name, phone_number, gateway_url, api_key,
+           daily_limit, delay_min, delay_max, active_hours_start, active_hours_end,
+           is_online, role)
+        VALUES
+          (${req.user.sub}, ${body.name}, ${body.phone_number}, ${body.gateway_url},
+           ${body.api_key ?? null}, ${body.daily_limit}, ${body.delay_min}, ${body.delay_max},
+           ${body.active_hours_start}, ${body.active_hours_end},
+           ${isOnline}, ${body.role})
+        RETURNING id, name, phone_number, gateway_url, role, daily_limit, delay_min, delay_max,
+                  active_hours_start, active_hours_end, is_online, is_active, created_at
+      `
+      const r = await setAccountMembers('sms_accounts', req.user.sub, acc.id, memberIds, tx)
+      if (r.error) throw Object.assign(new Error('Algún asesor seleccionado no existe'), { statusCode: 400 })
+      return { ...acc, assigned_member_id: r.member_ids[0] ?? null, assigned_member_ids: r.member_ids }
+    })
 
     // Registrar el webhook de SMS entrante en el gateway automáticamente.
     await syncIncomingWebhook(fastify, { id: account.id, gateway_url: body.gateway_url, api_key: body.api_key ?? null })
@@ -136,7 +226,23 @@ export async function smsRoutes(fastify) {
   // Editar configuración técnica (solo admin)
   fastify.patch('/sms/accounts/:id', { onRequest: pre }, async (req, reply) => {
     if (req.user.member_id) return reply.code(403).send({ error: 'Solo el administrador puede editar cuentas' })
-    const body = createSchema.omit({ assigned_member_id: true }).partial().parse(req.body)
+    // partial() conserva los .default() → sin limpiar, un PATCH parcial pisaría
+    // límites/horarios con los valores por defecto. Solo se toman las claves enviadas.
+    const parsed = createSchema.omit({ assigned_member_id: true, assigned_member_ids: true }).partial().safeParse(req.body ?? {})
+    if (!parsed.success) return responderErrores(reply, erroresPorCampo(parsed.error))
+    const enviados = new Set(Object.keys(req.body ?? {}))
+    const body = Object.fromEntries(Object.entries(parsed.data).filter(([k]) => enviados.has(k)))
+
+    const [actual] = await sql`
+      SELECT * FROM sms_accounts WHERE id = ${req.params.id} AND client_id = ${req.user.sub}
+    `
+    if (!actual) return reply.code(404).send({ error: 'Cuenta no encontrada' })
+    const reglas = await validarReglasCuenta(
+      req.user.sub,
+      { ...actual, ...body, api_key: body.api_key || null },
+      req.params.id,
+    )
+    if (Object.keys(reglas).length) return responderErrores(reply, reglas)
     // api_key = '' (cadena vacía explícita) → limpiar la credencial (cuenta sin auth).
     // Nota: omitirla del body = "no tocar" (conserva la actual); esto es lo contrario.
     if (body.api_key === '') body.api_key = null
@@ -158,17 +264,24 @@ export async function smsRoutes(fastify) {
       UPDATE sms_accounts
       SET ${sql(body, ...Object.keys(body))}
       WHERE id = ${req.params.id} AND client_id = ${req.user.sub}
-      RETURNING id, name, phone_number, gateway_url, daily_limit, delay_min, delay_max,
+      RETURNING id, name, phone_number, gateway_url, role, daily_limit, delay_min, delay_max,
                 active_hours_start, active_hours_end, is_online, is_active, assigned_member_id
     `
     if (!account) return reply.code(404).send({ error: 'Cuenta no encontrada' })
 
-    // Si cambió la conexión al gateway (URL o credenciales), re-registrar el webhook.
+    // Si cambió la conexión al gateway (URL o credenciales): volver a verificarla
+    // (antes quedaba "Offline" hasta pulsar Verificar) y re-registrar el webhook.
     if (body.gateway_url !== undefined || body.api_key !== undefined) {
       const [full] = await sql`
         SELECT id, gateway_url, api_key FROM sms_accounts WHERE id = ${req.params.id}
       `
-      if (full) await syncIncomingWebhook(fastify, full)
+      if (full) {
+        let isOnline = false
+        try { await new AndroidSmsAdapter(full).ping(); isOnline = true } catch {}
+        await sql`UPDATE sms_accounts SET is_online = ${isOnline} WHERE id = ${full.id}`
+        account.is_online = isOnline
+        await syncIncomingWebhook(fastify, full)
+      }
     }
 
     return account
@@ -177,16 +290,18 @@ export async function smsRoutes(fastify) {
   // Asignar cuenta a un miembro (solo admin)
   fastify.patch('/sms/accounts/:id/assign', { onRequest: pre }, async (req, reply) => {
     if (req.user.member_id) return reply.code(403).send({ error: 'Solo el administrador puede asignar cuentas' })
-    const { member_id } = z.object({ member_id: z.string().uuid().nullable() }).parse(req.body)
-
-    const [account] = await sql`
-      UPDATE sms_accounts
-      SET assigned_member_id = ${member_id}
-      WHERE id = ${req.params.id} AND client_id = ${req.user.sub}
-      RETURNING id, name, phone_number, assigned_member_id
-    `
-    if (!account) return reply.code(404).send({ error: 'Cuenta no encontrada' })
-    return account
+    // Nuevo: { member_ids: [uuid, ...] } (varios asesores; [] = sin asesor).
+    // Anterior (compatibilidad): { member_id: uuid | null }.
+    const body = z.object({
+      member_ids: z.array(z.string().uuid()).max(100).optional(),
+      member_id:  z.string().uuid().nullable().optional(),
+    }).refine(b => b.member_ids !== undefined || b.member_id !== undefined, {
+      message: 'Indica member_ids (lista de asesores)', path: ['member_ids'],
+    }).parse(req.body ?? {})
+    const r = await setAccountMembers('sms_accounts', req.user.sub, req.params.id, memberIdsFromBody(body))
+    if (r.error === 'not_found') return reply.code(404).send({ error: 'Cuenta no encontrada' })
+    if (r.error) return reply.code(400).send({ error: 'Algún asesor seleccionado no existe' })
+    return { id: req.params.id, assigned_member_id: r.member_ids[0] ?? null, assigned_member_ids: r.member_ids }
   })
 
   // Eliminar cuenta (solo admin)
@@ -211,9 +326,7 @@ export async function smsRoutes(fastify) {
 
   // Verificar gateway (admin y asesor asignado)
   fastify.get('/sms/accounts/:id/ping', { onRequest: pre }, async (req, reply) => {
-    const memberFilter = req.user.member_id
-      ? sql`AND assigned_member_id = ${req.user.member_id}`
-      : sql``
+    const memberFilter = accountScope(req, 'sms_accounts')
 
     const [account] = await sql`
       SELECT * FROM sms_accounts
@@ -325,6 +438,7 @@ export async function smsRoutes(fastify) {
     const [account] = await sql`
       SELECT * FROM sms_accounts
       WHERE id = ${body.account_id} AND client_id = ${req.user.sub} AND is_active = true
+        ${accountScope(req, 'sms_accounts')}
     `
     if (!account) return reply.code(404).send({ error: 'Cuenta no encontrada' })
 

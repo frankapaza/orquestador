@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { env } from '../../config/env.js'
 
 function makeUrl(raw) {
   // Convierte string de URL a objeto Postman v2.1 correcto
@@ -57,7 +58,7 @@ function folder(name, description, endpoints) {
 export async function docsRoutes(fastify) {
 
   fastify.get('/docs/postman', async (req, reply) => {
-    const base = process.env.TRACKING_BASE_URL ?? 'http://localhost:3002'
+    const base = env.TRACKING_BASE_URL.replace(/\/+$/, '')  // de la config del servidor, sin URL fija
     const apiBase = `${base}/api/v1`
 
     const collection = {

@@ -2,6 +2,8 @@ import { z } from 'zod'
 import bcrypt from 'bcryptjs'
 import crypto from 'node:crypto'
 import { sql } from '../../lib/db.js'
+import { accountScope } from '../../lib/member-scope.js'
+import { USERNAME_RE, USERNAME_MSG, normalizarUsername, usernameEnUso } from '../../lib/username.js'
 
 const ROLES = ['owner', 'asesor', 'editor', 'viewer']
 
@@ -24,10 +26,20 @@ export async function settingsRoutes(fastify) {
   // ── PERFIL ────────────────────────────────────────────────────────────────
 
   fastify.patch('/settings/profile', auth, async (req, reply) => {
+    // Es el perfil del administrador (tabla clients); un asesor no puede cambiarlo.
+    if (req.user.member_id) return reply.code(403).send({ error: 'Solo el administrador puede editar este perfil' })
     const body = z.object({
-      name:  z.string().min(2).optional(),
-      email: z.string().email().optional(),
+      name:     z.string().min(2).optional(),
+      email:    z.string().email().optional(),
+      username: z.string().optional(),
     }).parse(req.body)
+
+    let username = null
+    if (body.username !== undefined) {
+      username = normalizarUsername(body.username)
+      if (!USERNAME_RE.test(username)) return reply.code(400).send({ error: USERNAME_MSG })
+      if (await usernameEnUso(username, { exceptClientId: req.user.sub })) return reply.code(409).send({ error: 'Ese usuario ya está en uso' })
+    }
 
     if (body.email) {
       const [conflict] = await sql`SELECT id FROM clients WHERE email = ${body.email} AND id != ${req.user.sub}`
@@ -38,9 +50,10 @@ export async function settingsRoutes(fastify) {
       UPDATE clients
       SET name  = COALESCE(${body.name  ?? null}, name),
           email = COALESCE(${body.email ?? null}, email),
+          username = COALESCE(${username}, username),
           updated_at = now()
       WHERE id = ${req.user.sub}
-      RETURNING id, name, email, plan, is_admin, created_at
+      RETURNING id, name, email, username, plan, is_admin, created_at
     `
     return client
   })
@@ -51,12 +64,19 @@ export async function settingsRoutes(fastify) {
       new_password:     z.string().min(8),
     }).parse(req.body)
 
-    const [client] = await sql`SELECT password FROM clients WHERE id = ${req.user.sub}`
-    const valid = await bcrypt.compare(body.current_password, client.password)
-    if (!valid) return reply.code(400).send({ error: 'Contrasena actual incorrecta' })
+    // Cada uno cambia SU contraseña: el asesor la suya (client_members), el
+    // administrador la de la cuenta (clients).
+    const memberId = req.user.member_id
+    const [row] = memberId
+      ? await sql`SELECT password FROM client_members WHERE id = ${memberId} AND client_id = ${req.user.sub}`
+      : await sql`SELECT password FROM clients WHERE id = ${req.user.sub}`
+    if (!row) return reply.code(404).send({ error: 'Usuario no encontrado' })
+    const valid = await bcrypt.compare(body.current_password, row.password)
+    if (!valid) return reply.code(400).send({ error: 'Contraseña actual incorrecta' })
 
     const hashed = await bcrypt.hash(body.new_password, 10)
-    await sql`UPDATE clients SET password = ${hashed}, updated_at = now() WHERE id = ${req.user.sub}`
+    if (memberId) await sql`UPDATE client_members SET password = ${hashed} WHERE id = ${memberId}`
+    else          await sql`UPDATE clients SET password = ${hashed}, updated_at = now() WHERE id = ${req.user.sub}`
     return { ok: true }
   })
 
@@ -70,7 +90,8 @@ export async function settingsRoutes(fastify) {
              is_connected, role, daily_limit, sent_today,
              active_hours_start, active_hours_end
       FROM whatsapp_accounts
-      WHERE client_id = ${clientId} AND assigned_member_id = ${req.user.member_id} AND is_active = true
+      WHERE client_id = ${clientId} ${accountScope(req, 'whatsapp_accounts')} AND is_active = true
+      ORDER BY created_at
       LIMIT 1
     ` : []
 
@@ -79,7 +100,8 @@ export async function settingsRoutes(fastify) {
              is_online, daily_limit, sent_today,
              active_hours_start, active_hours_end
       FROM sms_accounts
-      WHERE client_id = ${clientId} AND assigned_member_id = ${req.user.member_id} AND is_active = true
+      WHERE client_id = ${clientId} ${accountScope(req, 'sms_accounts')} AND is_active = true
+      ORDER BY created_at
       LIMIT 1
     ` : []
 
@@ -104,13 +126,16 @@ export async function settingsRoutes(fastify) {
 
   fastify.get('/settings/team', auth, async (req) => {
     const members = await sql`
-      SELECT id, name, email, role, is_active, created_at
+      SELECT id, name, email, username, role, is_active, created_at,
+             -- Vínculos con usuarios de sistemas integrados (por canal), ver migración 042.
+             (SELECT coalesce(json_agg(json_build_object('canal', iv.canal, 'usuario', iv.usuario_externo) ORDER BY iv.canal), '[]')
+                FROM integracion_vinculos iv WHERE iv.member_id = client_members.id) AS vinculos
       FROM client_members
       WHERE client_id = ${req.user.sub}
       ORDER BY created_at ASC
     `
     // Incluir el dueño al inicio
-    const [owner] = await sql`SELECT id, name, email FROM clients WHERE id = ${req.user.sub}`
+    const [owner] = await sql`SELECT id, name, email, username FROM clients WHERE id = ${req.user.sub}`
     return [
       { ...owner, role: 'owner', is_active: true, is_owner: true },
       ...members,
@@ -118,12 +143,18 @@ export async function settingsRoutes(fastify) {
   })
 
   fastify.post('/settings/team', auth, async (req, reply) => {
+    if (req.user.member_id) return reply.code(403).send({ error: 'Solo el administrador gestiona el equipo' })
     const body = z.object({
       name:     z.string().min(2),
       email:    z.string().email(),
+      username: z.string(),
       password: z.string().min(8),
       role:     z.enum(['asesor', 'editor', 'viewer']).default('asesor'),
     }).parse(req.body)
+
+    const username = normalizarUsername(body.username)
+    if (!USERNAME_RE.test(username)) return reply.code(400).send({ error: USERNAME_MSG })
+    if (await usernameEnUso(username)) return reply.code(409).send({ error: 'Ese usuario ya está en uso' })
 
     // Verificar que el email no exista en clientes ni en miembros
     const [clientConflict] = await sql`SELECT id FROM clients WHERE email = ${body.email}`
@@ -134,31 +165,42 @@ export async function settingsRoutes(fastify) {
 
     const hashed = await bcrypt.hash(body.password, 10)
     const [member] = await sql`
-      INSERT INTO client_members (client_id, name, email, password, role)
-      VALUES (${req.user.sub}, ${body.name}, ${body.email}, ${hashed}, ${body.role})
-      RETURNING id, name, email, role, is_active, created_at
+      INSERT INTO client_members (client_id, name, email, username, password, role)
+      VALUES (${req.user.sub}, ${body.name}, ${body.email}, ${username}, ${hashed}, ${body.role})
+      RETURNING id, name, email, username, role, is_active, created_at
     `
     return reply.code(201).send(member)
   })
 
   fastify.patch('/settings/team/:id', auth, async (req, reply) => {
+    if (req.user.member_id) return reply.code(403).send({ error: 'Solo el administrador gestiona el equipo' })
     const body = z.object({
       role:      z.enum(['asesor', 'editor', 'viewer']).optional(),
       is_active: z.boolean().optional(),
+      username:  z.string().optional(),
     }).parse(req.body)
+
+    let username = null
+    if (body.username !== undefined) {
+      username = normalizarUsername(body.username)
+      if (!USERNAME_RE.test(username)) return reply.code(400).send({ error: USERNAME_MSG })
+      if (await usernameEnUso(username, { exceptMemberId: req.params.id })) return reply.code(409).send({ error: 'Ese usuario ya está en uso' })
+    }
 
     const [member] = await sql`
       UPDATE client_members
       SET role      = COALESCE(${body.role ?? null}, role),
-          is_active = COALESCE(${body.is_active ?? null}, is_active)
+          is_active = COALESCE(${body.is_active ?? null}, is_active),
+          username  = COALESCE(${username}, username)
       WHERE id = ${req.params.id} AND client_id = ${req.user.sub}
-      RETURNING id, name, email, role, is_active
+      RETURNING id, name, email, username, role, is_active
     `
     if (!member) return reply.code(404).send({ error: 'Miembro no encontrado' })
     return member
   })
 
   fastify.delete('/settings/team/:id', auth, async (req, reply) => {
+    if (req.user.member_id) return reply.code(403).send({ error: 'Solo el administrador gestiona el equipo' })
     const [member] = await sql`
       DELETE FROM client_members WHERE id = ${req.params.id} AND client_id = ${req.user.sub}
       RETURNING id
@@ -208,9 +250,17 @@ export async function settingsRoutes(fastify) {
 
   // ── API KEYS ──────────────────────────────────────────────────────────────
 
-  fastify.get('/settings/api-keys', auth, async (req) => {
+  // Tipos de API key: 'full' (toda la API) o 'integracion' (solo MSEG, ver
+  // migración 042 y modules/integracion). Las API keys son cosa del administrador.
+  const soloAdmin = (req, reply) => {
+    if (req.user.member_id) { reply.code(403).send({ error: 'Solo el administrador puede gestionar las API keys' }); return false }
+    return true
+  }
+
+  fastify.get('/settings/api-keys', auth, async (req, reply) => {
+    if (!soloAdmin(req, reply)) return
     return sql`
-      SELECT id, name, key_prefix, last_used_at, is_active, created_at
+      SELECT id, name, key_prefix, scope, last_used_at, is_active, created_at
       FROM api_keys
       WHERE client_id = ${req.user.sub}
       ORDER BY created_at DESC
@@ -218,16 +268,20 @@ export async function settingsRoutes(fastify) {
   })
 
   fastify.post('/settings/api-keys', auth, async (req, reply) => {
-    const body = z.object({ name: z.string().min(2) }).parse(req.body)
+    if (!soloAdmin(req, reply)) return
+    const body = z.object({
+      name:  z.string().trim().min(2, 'El nombre debe tener al menos 2 caracteres').max(100),
+      scope: z.enum(['full', 'integracion']).default('full'),
+    }).parse(req.body)
 
     const rawKey    = generateApiKey()
     const keyHash   = sha256(rawKey)
     const keyPrefix = rawKey.slice(0, 13) // "kubo_" + 8 chars
 
     const [apiKey] = await sql`
-      INSERT INTO api_keys (client_id, name, key_hash, key_prefix)
-      VALUES (${req.user.sub}, ${body.name}, ${keyHash}, ${keyPrefix})
-      RETURNING id, name, key_prefix, created_at
+      INSERT INTO api_keys (client_id, name, key_hash, key_prefix, scope)
+      VALUES (${req.user.sub}, ${body.name}, ${keyHash}, ${keyPrefix}, ${body.scope})
+      RETURNING id, name, key_prefix, scope, created_at
     `
 
     // Devolver la clave completa UNA SOLA VEZ
@@ -235,6 +289,7 @@ export async function settingsRoutes(fastify) {
   })
 
   fastify.delete('/settings/api-keys/:id', auth, async (req, reply) => {
+    if (!soloAdmin(req, reply)) return
     const [key] = await sql`
       DELETE FROM api_keys WHERE id = ${req.params.id} AND client_id = ${req.user.sub}
       RETURNING id

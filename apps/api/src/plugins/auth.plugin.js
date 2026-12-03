@@ -19,15 +19,22 @@ async function authPlugin(fastify) {
     if (token.startsWith('kubo_')) {
       const hash = sha256(token)
       const [key] = await sql`
-        SELECT ak.client_id, c.email, c.is_active, c.is_admin
+        SELECT ak.client_id, ak.scope, c.email, c.is_active, c.is_admin
         FROM api_keys ak
         JOIN clients c ON c.id = ak.client_id
         WHERE ak.key_hash = ${hash} AND ak.is_active = true AND c.is_active = true
       `
       if (!key) return reply.code(401).send({ error: 'API key invalida o revocada' })
 
+      // Clave de integración: solo sirve en las rutas marcadas con
+      // config.integracion = true. Si se filtra, no permite leer ni enviar nada más.
+      const scope = key.scope ?? 'full'
+      if (scope !== 'full' && !req.routeOptions?.config?.integracion) {
+        return reply.code(403).send({ error: 'Esta API key es solo de integración' })
+      }
+
       await sql`UPDATE api_keys SET last_used_at = now() WHERE key_hash = ${hash}`
-      req.user = { sub: key.client_id, email: key.email, is_admin: key.is_admin ?? false }
+      req.user = { sub: key.client_id, email: key.email, is_admin: key.is_admin ?? false, via_api_key: true, api_key_scope: scope }
       return
     }
 

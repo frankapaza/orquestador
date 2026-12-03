@@ -93,5 +93,9 @@ export function canonicalPhone(raw) {
   const s = String(raw ?? '').trim()
   if (!s) return s
   const digits = (s.startsWith('+') ? s.slice(1) : s).replace(/\D/g, '')
+  // Celular peruano escrito SIN código de país (9 dígitos que empiezan con 9, como
+  // los guarda MCOB): se completa con +51. Sin esto "966000333" se leería como
+  // +966 (Arabia Saudita). Con "+" explícito se respeta tal cual.
+  if (!s.startsWith('+') && /^9\d{8}$/.test(digits)) return '+51' + digits
   return digits.length >= 8 ? '+' + digits : s
 }

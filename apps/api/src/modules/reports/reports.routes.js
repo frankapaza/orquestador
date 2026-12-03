@@ -1,4 +1,5 @@
 import { sql } from '../../lib/db.js'
+import { accountScope, memberAccountIds } from '../../lib/member-scope.js'
 
 export async function reportsRoutes(fastify) {
   const auth = { onRequest: [fastify.authenticate] }
@@ -9,25 +10,23 @@ export async function reportsRoutes(fastify) {
     const memberId  = req.user.member_id ?? null
     const isAdvisor = !!memberId
 
-    // Para asesores: obtener sus cuentas asignadas
-    let advisorAccountIds = []
-    if (isAdvisor) {
-      const waIds  = await sql`SELECT id FROM whatsapp_accounts WHERE client_id=${clientId} AND assigned_member_id=${memberId} AND is_active=true`
-      const smsIds = await sql`SELECT id FROM sms_accounts WHERE client_id=${clientId} AND assigned_member_id=${memberId} AND is_active=true`
-      advisorAccountIds = [...waIds.map(r => r.id), ...smsIds.map(r => r.id)]
-    }
+    // Para asesores: solo sus números asignados (un número puede tener varios
+    // asesores). Subconsulta parametrizada (antes se armaba con sql.unsafe).
+    const misCuentas = isAdvisor ? memberAccountIds(clientId, memberId) : null
 
-    const convAccountFilter = isAdvisor && advisorAccountIds.length > 0
-      ? sql`AND account_id::text = ANY(ARRAY[${sql.unsafe(advisorAccountIds.map(id => `'${id}'`).join(','))}])`
-      : isAdvisor ? sql`AND 1=0` : sql``
+    const convAccountFilter = isAdvisor ? sql`AND account_id IN (${misCuentas})` : sql``
 
-    const msgAccountFilter = isAdvisor && advisorAccountIds.length > 0
+    const msgAccountFilter = isAdvisor
       ? sql`AND (
-          (channel='whatsapp' AND (from_number IN (SELECT phone_number FROM whatsapp_accounts WHERE id::text = ANY(ARRAY[${sql.unsafe(advisorAccountIds.map(id => `'${id}'`).join(','))}])) OR to_number IN (SELECT phone_number FROM whatsapp_accounts WHERE id::text = ANY(ARRAY[${sql.unsafe(advisorAccountIds.map(id => `'${id}'`).join(','))}]))))
+          (channel='whatsapp' AND (
+            from_number IN (SELECT phone_number FROM whatsapp_accounts WHERE id IN (${misCuentas}))
+            OR to_number IN (SELECT phone_number FROM whatsapp_accounts WHERE id IN (${misCuentas}))))
           OR
-          (channel='sms' AND (from_number IN (SELECT phone_number FROM sms_accounts WHERE id::text = ANY(ARRAY[${sql.unsafe(advisorAccountIds.map(id => `'${id}'`).join(','))}])) OR to_number IN (SELECT phone_number FROM sms_accounts WHERE id::text = ANY(ARRAY[${sql.unsafe(advisorAccountIds.map(id => `'${id}'`).join(','))}]))))
+          (channel='sms' AND (
+            from_number IN (SELECT phone_number FROM sms_accounts WHERE id IN (${misCuentas}))
+            OR to_number IN (SELECT phone_number FROM sms_accounts WHERE id IN (${misCuentas}))))
         )`
-      : isAdvisor ? sql`AND 1=0` : sql``
+      : sql``
 
     // Métricas de email (solo admin/editor)
     const emailTotals = isAdvisor ? null : (await sql`
@@ -94,8 +93,8 @@ export async function reportsRoutes(fastify) {
     // Canales del asesor vs todos
     const [channels] = isAdvisor ? await sql`
       SELECT
-        (SELECT COUNT(*) FROM whatsapp_accounts WHERE client_id=${clientId} AND assigned_member_id=${memberId} AND is_connected=true) AS wa_connected,
-        (SELECT COUNT(*) FROM sms_accounts       WHERE client_id=${clientId} AND assigned_member_id=${memberId} AND is_online=true)   AS sms_online,
+        (SELECT COUNT(*) FROM whatsapp_accounts wa WHERE wa.client_id=${clientId} ${accountScope(req, 'whatsapp_accounts', 'wa')} AND wa.is_connected=true) AS wa_connected,
+        (SELECT COUNT(*) FROM sms_accounts       sa WHERE sa.client_id=${clientId} ${accountScope(req, 'sms_accounts', 'sa')} AND sa.is_online=true)      AS sms_online,
         0 AS email_active
     ` : await sql`
       SELECT

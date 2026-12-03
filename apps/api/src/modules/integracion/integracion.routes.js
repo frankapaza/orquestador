@@ -1,0 +1,191 @@
+import { z } from 'zod'
+import { sql } from '../../lib/db.js'
+
+// Integración con otros sistemas (por ejemplo, el módulo de seguridad de Kubo).
+//
+// El otro sistema llama a estas rutas desde su servidor con una API key de tipo
+// 'integracion' (Configuración → API Keys → "Integración").
+//
+//   GET    /integracion/estado                              → "Probar conexión": a qué empresa pertenece la clave
+//   GET    /integracion/asesores?canal=whatsapp|sms         → asesores con sus números DE ESE CANAL
+//   GET    /integracion/vinculos/:canal/:usuarioExterno     → a qué asesor está vinculado un usuario externo
+//   PUT    /integracion/vinculos/:canal/:usuarioExterno     → vincular (o cambiar) su asesor
+//   DELETE /integracion/vinculos/:canal/:usuarioExterno     → desvincular
+//
+// El vínculo es POR CANAL: un usuario externo puede tener un asesor para WhatsApp
+// y otro para SMS. Los ACCESOS (qué números atiende cada asesor) se dan siempre
+// aquí, en el orquestador; el otro sistema nunca escribe números ni contraseñas.
+//
+// También aceptan el token del administrador (JWT sin member_id) y una API key
+// completa, para poder probarlas. Un asesor no puede usarlas.
+
+const CANALES = ['whatsapp', 'sms']
+
+const opciones = (fastify) => ({
+  onRequest: [fastify.authenticate, soloEmpresa],
+  config: { integracion: true },
+})
+
+async function soloEmpresa(req, reply) {
+  if (req.user?.member_id) {
+    return reply.code(403).send({ error: 'Solo el administrador o la integración pueden usar estas rutas' })
+  }
+}
+
+const canalSchema = z.enum(CANALES, { errorMap: () => ({ message: 'El canal debe ser whatsapp o sms' }) })
+
+const vinculoParams = z.object({
+  canal: canalSchema,
+  usuarioExterno: z.coerce.number({ invalid_type_error: 'El id del usuario externo debe ser un número' })
+    .int().positive('El id del usuario externo debe ser un número positivo'),
+})
+
+// Números asignados a cada asesor en UN canal, agrupados por asesor.
+async function numerosPorAsesor(clientId, canal, memberIds) {
+  if (!memberIds.length) return new Map()
+  const filas = canal === 'whatsapp'
+    ? await sql`
+        SELECT am.member_id, wa.id, wa.name, wa.phone_number, wa.is_connected AS conectado
+          FROM whatsapp_account_members am
+          JOIN whatsapp_accounts wa ON wa.id = am.account_id
+         WHERE wa.client_id = ${clientId} AND wa.is_active = true AND am.member_id IN ${sql(memberIds)}
+         ORDER BY wa.name`
+    : await sql`
+        SELECT am.member_id, sa.id, sa.name, sa.phone_number, true AS conectado
+          FROM sms_account_members am
+          JOIN sms_accounts sa ON sa.id = am.account_id
+         WHERE sa.client_id = ${clientId} AND sa.is_active = true AND am.member_id IN ${sql(memberIds)}
+         ORDER BY sa.name`
+  const mapa = new Map()
+  for (const f of filas) {
+    if (!mapa.has(f.member_id)) mapa.set(f.member_id, [])
+    mapa.get(f.member_id).push({
+      id: f.id, canal, nombre: f.name, telefono: f.phone_number, conectado: !!f.conectado,
+    })
+  }
+  return mapa
+}
+
+function asesorDto(m, numeros) {
+  return {
+    id:                 m.id,
+    nombre:             m.name,
+    usuario:            m.username,
+    rol:                m.role,
+    activo:             !!m.is_active,
+    usuario_externo_id: m.usuario_externo_id ?? null,
+    usuario_externo:    m.usuario_externo ?? null,
+    vinculado_at:       m.vinculado_at ?? null,
+    numeros:            numeros ?? [],
+  }
+}
+
+// Asesor + su vínculo en el canal (si tiene).
+async function asesorConVinculo(clientId, canal, memberId) {
+  const [m] = await sql`
+    SELECT cm.id, cm.name, cm.username, cm.role, cm.is_active,
+           iv.usuario_externo_id, iv.usuario_externo, iv.updated_at AS vinculado_at
+      FROM client_members cm
+      LEFT JOIN integracion_vinculos iv
+        ON iv.member_id = cm.id AND iv.client_id = cm.client_id AND iv.canal = ${canal}
+     WHERE cm.id = ${memberId} AND cm.client_id = ${clientId}
+  `
+  if (!m) return null
+  const numeros = await numerosPorAsesor(clientId, canal, [m.id])
+  return asesorDto(m, numeros.get(m.id))
+}
+
+export async function integracionRoutes(fastify) {
+  const opts = opciones(fastify)
+
+  // "Probar conexión".
+  fastify.get('/integracion/estado', opts, async (req) => {
+    const [c] = await sql`SELECT name FROM clients WHERE id = ${req.user.sub}`
+    const [{ total }] = await sql`
+      SELECT count(*)::int AS total FROM client_members WHERE client_id = ${req.user.sub} AND is_active = true
+    `
+    return { conectado: true, empresa: c?.name ?? null, asesores_activos: total }
+  })
+
+  // Asesores activos con sus números del canal pedido (para el combo del otro sistema).
+  fastify.get('/integracion/asesores', opts, async (req) => {
+    const { canal } = z.object({ canal: canalSchema.default('whatsapp') }).parse(req.query ?? {})
+    const miembros = await sql`
+      SELECT cm.id, cm.name, cm.username, cm.role, cm.is_active,
+             iv.usuario_externo_id, iv.usuario_externo, iv.updated_at AS vinculado_at
+        FROM client_members cm
+        LEFT JOIN integracion_vinculos iv
+          ON iv.member_id = cm.id AND iv.client_id = cm.client_id AND iv.canal = ${canal}
+       WHERE cm.client_id = ${req.user.sub} AND cm.is_active = true
+       ORDER BY lower(cm.name)
+    `
+    const numeros = await numerosPorAsesor(req.user.sub, canal, miembros.map(m => m.id))
+    return miembros.map(m => asesorDto(m, numeros.get(m.id)))
+  })
+
+  // Asesor vinculado a un usuario externo en un canal (o vinculado: false).
+  fastify.get('/integracion/vinculos/:canal/:usuarioExterno', opts, async (req) => {
+    const { canal, usuarioExterno } = vinculoParams.parse(req.params)
+    const [v] = await sql`
+      SELECT member_id FROM integracion_vinculos
+       WHERE client_id = ${req.user.sub} AND canal = ${canal} AND usuario_externo_id = ${usuarioExterno}
+    `
+    if (!v) return { vinculado: false, asesor: null }
+    return { vinculado: true, asesor: await asesorConVinculo(req.user.sub, canal, v.member_id) }
+  })
+
+  // Vincular un usuario externo con un asesor en un canal. Si el usuario ya tenía
+  // otro asesor en ese canal, se cambia (es "editar" en el otro sistema). Si el
+  // asesor ya es de OTRO usuario en ese canal, se rechaza: primero hay que desvincularlo.
+  fastify.put('/integracion/vinculos/:canal/:usuarioExterno', opts, async (req, reply) => {
+    const { canal, usuarioExterno } = vinculoParams.parse(req.params)
+    const body = z.object({
+      asesor_id:       z.string().uuid('Asesor inválido'),
+      usuario_externo: z.string().trim().min(1, 'Falta el login del usuario externo').max(100),
+    }).parse(req.body)
+
+    const resultado = await sql.begin(async tx => {
+      const [asesor] = await tx`
+        SELECT id, name, is_active FROM client_members
+         WHERE id = ${body.asesor_id} AND client_id = ${req.user.sub}
+         FOR UPDATE
+      `
+      if (!asesor) return { code: 404, error: 'El asesor no existe en esta empresa' }
+      if (!asesor.is_active) return { code: 400, error: `El asesor ${asesor.name} está desactivado en el orquestador` }
+
+      const [ocupado] = await tx`
+        SELECT usuario_externo_id, usuario_externo FROM integracion_vinculos
+         WHERE client_id = ${req.user.sub} AND canal = ${canal} AND member_id = ${asesor.id}
+           AND usuario_externo_id <> ${usuarioExterno}
+      `
+      if (ocupado) {
+        return {
+          code: 409,
+          error: `El asesor ${asesor.name} ya está vinculado al usuario ${ocupado.usuario_externo}. Desvincúlalo primero.`,
+        }
+      }
+
+      await tx`
+        INSERT INTO integracion_vinculos (client_id, canal, usuario_externo_id, usuario_externo, member_id)
+        VALUES (${req.user.sub}, ${canal}, ${usuarioExterno}, ${body.usuario_externo}, ${asesor.id})
+        ON CONFLICT (client_id, canal, usuario_externo_id)
+        DO UPDATE SET member_id = EXCLUDED.member_id, usuario_externo = EXCLUDED.usuario_externo, updated_at = now()
+      `
+      return { memberId: asesor.id }
+    })
+
+    if (resultado.error) return reply.code(resultado.code).send({ error: resultado.error })
+    return { vinculado: true, asesor: await asesorConVinculo(req.user.sub, canal, resultado.memberId) }
+  })
+
+  // Desvincular (idempotente: si no estaba vinculado, igual responde ok).
+  fastify.delete('/integracion/vinculos/:canal/:usuarioExterno', opts, async (req) => {
+    const { canal, usuarioExterno } = vinculoParams.parse(req.params)
+    const filas = await sql`
+      DELETE FROM integracion_vinculos
+       WHERE client_id = ${req.user.sub} AND canal = ${canal} AND usuario_externo_id = ${usuarioExterno}
+      RETURNING member_id
+    `
+    return { desvinculado: filas.length > 0 }
+  })
+}
