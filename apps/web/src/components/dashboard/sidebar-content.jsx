@@ -40,9 +40,10 @@ function NavLink({ item, active, collapsed, onNavigate }) {
       className={cn(
         'flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors',
         collapsed && 'justify-center px-0',
+        // Menú lavanda: activo en índigo sólido (navy-600) con texto blanco; resto en navy-900.
         active
-          ? 'bg-jungle-green-600 text-white shadow-sm'
-          : 'text-jungle-green-900/70 hover:bg-jungle-green-100 hover:text-jungle-green-800',
+          ? 'bg-navy-600 text-white shadow-sm'
+          : 'text-navy-900/80 hover:bg-navy-200/70 hover:text-navy-900',
       )}
     >
       {Icon ? (
@@ -77,16 +78,18 @@ export default function SidebarContent({
 }) {
   return (
     <TooltipProvider delayDuration={0}>
-    <div className="flex h-full flex-col bg-jungle-green-50">
+    {/* Menú lateral en lavanda (navy-100), punto medio entre oscuro y pálido: da identidad sin
+        recargar; el área de trabajo queda en gris claro con tarjetas blancas. */}
+    <div className="flex h-full flex-col bg-navy-100">
       {/* Marca */}
-      <div className={cn('flex h-16 items-center gap-2.5 border-b border-jungle-green-100 px-4', collapsed && 'justify-center px-0')}>
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-jungle-green-600 text-white">
+      <div className={cn('flex h-16 items-center gap-2.5 border-b border-navy-200 px-4', collapsed && 'justify-center px-0')}>
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-navy-600 text-white shadow-sm">
           <Box className="h-5 w-5" />
         </div>
         {!collapsed && (
           <div className="leading-none">
-            <span className="text-base font-semibold tracking-tight text-foreground">Kubo</span>
-            <span className="ml-1.5 text-xs text-muted-foreground">Orquestador</span>
+            <span className="text-base font-semibold tracking-tight text-navy-900">Kubo</span>
+            <span className="ml-1.5 text-xs text-navy-700/70">Orquestador</span>
           </div>
         )}
       </div>
@@ -96,7 +99,7 @@ export default function SidebarContent({
         {sections.map(section => (
           <div key={section.label}>
             {!collapsed && (
-              <p className="mb-1.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-jungle-green-800/50">
+              <p className="mb-1.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-navy-700/70">
                 {section.label}
               </p>
             )}
@@ -111,7 +114,7 @@ export default function SidebarContent({
         {isAdmin && (
           <div>
             {!collapsed && (
-              <p className="mb-1.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-jungle-green-800/50">
+              <p className="mb-1.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-navy-700/70">
                 Sistema
               </p>
             )}
@@ -127,15 +130,15 @@ export default function SidebarContent({
 
       {/* Identidad del usuario */}
       {user && (
-        <div className={cn('border-t border-jungle-green-100 p-3', collapsed && 'flex justify-center')}>
+        <div className={cn('border-t border-navy-200 p-3', collapsed && 'flex justify-center')}>
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-jungle-green-600 text-sm font-semibold uppercase text-white">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-navy-600 text-sm font-semibold uppercase text-white">
               {user.name?.[0] ?? user.email?.[0] ?? 'U'}
             </div>
             {!collapsed && (
               <div className="min-w-0">
-                <p className="truncate text-sm font-medium text-foreground">{user.name ?? user.email}</p>
-                <p className="truncate text-xs text-muted-foreground">
+                <p className="truncate text-sm font-medium text-navy-900">{user.name ?? user.email}</p>
+                <p className="truncate text-xs text-navy-700/70">
                   {isAdmin ? 'Administrador' : isMember ? user.role ?? 'Asesor' : 'Owner'}
                 </p>
               </div>

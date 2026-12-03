@@ -10,7 +10,7 @@ import { EmptyState }   from '@/components/ui/empty-state'
 import { Button }       from '@/components/ui/button'
 import { Input }        from '@/components/ui/input'
 import { CountryPhoneInput, Flag, DEFAULT_COUNTRY, resolveCountry, nationalNumber } from '@/components/ui/phone-input'
-import { SelectMenu } from '@/components/ui/select-menu'
+import { MultiSelectMenu } from '@/components/ui/select-menu'
 import { Skeleton } from '@/components/ui/skeleton'
 import { PhoneCall, QrCode, RefreshCw, RotateCcw, Trash2, Save, Zap, Link2, User, Plus, CheckCircle, Loader2, Smartphone, Wifi, X, Clock, Gauge, ChevronDown, Megaphone, MessageCircle, AlertTriangle } from '../../../components/ui/icons'
 
@@ -29,7 +29,7 @@ const EMPTY = {
   name: '', instance_name: '', evolution_url: '', evolution_api_key: '',
   daily_limit: 200, delay_min: 10, delay_max: 30,
   active_hours_start: '08:00', active_hours_end: '20:00', role: 'campaign',
-  assigned_member_id: null,
+  assigned_member_ids: [],
 }
 
 const GUIDE_STEPS = [
@@ -159,7 +159,7 @@ export default function WhatsappAccountsPage() {
         active_hours_start: form.active_hours_start,
         active_hours_end:   form.active_hours_end,
         role:               form.role,
-        assigned_member_id: form.assigned_member_id || null,
+        assigned_member_ids: form.assigned_member_ids ?? [],
         ...(form.provider === 'evolution' ? {
           evolution_url:     form.evolution_url,
           evolution_api_key: form.evolution_api_key,
@@ -184,12 +184,17 @@ export default function WhatsappAccountsPage() {
     }
   }
 
-  async function assign(accountId, memberId) {
+  // Un número puede tener VARIOS asesores: se envía la lista completa.
+  async function assign(accountId, memberIds) {
     setAssigningId(accountId)
+    // Actualización inmediata en pantalla (el menú sigue abierto para marcar más).
+    setAccounts(prev => prev.map(a => a.id === accountId ? { ...a, assigned_member_ids: memberIds } : a))
     try {
-      await api.patch(`/whatsapp/accounts/${accountId}/assign`, { member_id: memberId || null })
-      load()
-    } catch {}
+      await api.patch(`/whatsapp/accounts/${accountId}/assign`, { member_ids: memberIds })
+    } catch (err) {
+      setError(err?.response?.data?.error ?? 'No se pudo guardar la asignación')
+    }
+    await load()
     setAssigningId(null)
   }
 
@@ -298,7 +303,7 @@ export default function WhatsappAccountsPage() {
   const stats = {
     total:     accounts.length,
     connected: accounts.filter(a => a.is_connected).length,
-    assigned:  accounts.filter(a => a.assigned_member_id).length,
+    assigned:  accounts.filter(a => a.assigned_member_ids?.length).length,
   }
 
   return (
@@ -380,7 +385,7 @@ export default function WhatsappAccountsPage() {
                 <div className="grid grid-cols-2 gap-2">
                   {ROLE_OPTIONS.map(r => (
                     <button key={r.value} type="button"
-                      onClick={() => setForm(f => ({ ...f, role: r.value, assigned_member_id: r.value === 'campaign' ? null : f.assigned_member_id }))}
+                      onClick={() => setForm(f => ({ ...f, role: r.value, assigned_member_ids: r.value === 'campaign' ? [] : f.assigned_member_ids }))}
                       className={`rounded-xl border-2 p-3 text-left transition-all ${
                         form.role === r.value ? 'border-jungle-green-500 bg-jungle-green-50' : 'border-border bg-card hover:border-jungle-green-200'
                       }`}>
@@ -498,15 +503,17 @@ export default function WhatsappAccountsPage() {
               {form.role === 'advisor' && members.length > 0 && (
                 <div>
                   <label className={labelCls}>
-                    Asignar a asesor <HelpTooltip text="El asesor podrá ver este número en 'Mi teléfono' y escanear el QR." />
+                    Asignar a asesores <HelpTooltip text="Puedes elegir varios asesores: todos verán y responderán los chats de este número en el Inbox, y podrán escanear el QR desde 'Mi teléfono'." />
                   </label>
-                  <select
-                    value={form.assigned_member_id ?? ''}
-                    onChange={e => setForm(f => ({ ...f, assigned_member_id: e.target.value || null }))}
-                    className={selectCls}>
-                    <option value="">Sin asignar</option>
-                    {members.map(m => (<option key={m.id} value={m.id}>{m.name} ({m.email})</option>))}
-                  </select>
+                  <div className="mt-1.5">
+                    <MultiSelectMenu
+                      value={form.assigned_member_ids ?? []}
+                      onChange={ids => setForm(f => ({ ...f, assigned_member_ids: ids }))}
+                      placeholder="Sin asignar"
+                      leadingIcon={<User size={15} className="ml-0.5 shrink-0 text-muted-foreground" />}
+                      options={members.map(m => ({ value: m.id, label: `${m.name} (${m.email})` }))}
+                    />
+                  </div>
                 </div>
               )}
 
@@ -701,21 +708,20 @@ export default function WhatsappAccountsPage() {
               {/* Asignación */}
               <div className="mx-5 mb-4">
                 <label className="mb-1.5 flex items-center gap-1 text-xs font-medium text-muted-foreground">
-                  Asignado a <HelpTooltip text="El asesor asignado puede escanear el QR desde 'Mi teléfono'" />
+                  Asignado a <HelpTooltip text="Puedes asignar varios asesores: todos ven y responden los chats de este número. Pueden escanear el QR desde 'Mi teléfono'." />
                 </label>
-                <SelectMenu
-                  value={acc.assigned_member_id ?? ''}
-                  onChange={v => assign(acc.id, v)}
+                <MultiSelectMenu
+                  value={acc.assigned_member_ids ?? []}
+                  onChange={ids => assign(acc.id, ids)}
                   disabled={assigningId === acc.id}
                   loading={assigningId === acc.id}
                   placeholder="Sin asignar"
                   leadingIcon={
-                    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${acc.assigned_member_id ? 'bg-jungle-green-100 text-jungle-green-700' : 'bg-muted text-muted-foreground'}`}>
+                    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${acc.assigned_member_ids?.length ? 'bg-jungle-green-100 text-jungle-green-700' : 'bg-muted text-muted-foreground'}`}>
                       <User size={13} strokeWidth={2} />
                     </span>
                   }
                   options={[
-                    { value: '', label: 'Sin asignar' },
                     ...members.map(m => ({
                       value: m.id,
                       label: m.name,

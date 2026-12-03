@@ -1,20 +1,22 @@
 'use client'
-import { useEffect, useState, useRef, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useState, useRef, useCallback } from 'react'
 import api from '../../../lib/api'
 import {
-  Plus, Send, X, MessageCircle, Smartphone, Search, AlertTriangle, XCircle,
+  Plus, Send, X, MessageCircle, Search, AlertTriangle, XCircle,
   Paperclip, Download, FileText, Mic, Loader2, Phone, Mail, AtSign, Users,
-  Clock, CheckCircle, ExternalLink, RotateCcw, Inbox, PhoneCall, Check, Bot,
+  Clock, CheckCircle, ExternalLink, RotateCcw, Inbox, PhoneCall, Check, Bot, Sparkles, Lock,
+  Image as ImageIcon, Video, Sticker, User, UserCheck, Smartphone, Megaphone, Plug, Shield,
 } from '../../../components/ui/icons'
+import { remitenteMensaje, esMensajeMio } from '@/lib/remitente'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Flag, resolveCountry, nationalNumber, CountryPhoneInput, DEFAULT_COUNTRY } from '@/components/ui/phone-input'
 import { SelectMenu } from '@/components/ui/select-menu'
+import { WhatsAppIcon, SmsIcon, ChannelLogo, ChannelAvatarBadge } from '@/components/ui/channel-icons'
 import { cn } from '@/lib/utils'
 
 // ── Utilidades ───────────────────────────────────────────────────────────────
 const CHANNEL_LABEL = { whatsapp: 'WhatsApp', sms: 'SMS' }
-const CHANNEL_DOT   = { whatsapp: 'bg-green-500', sms: 'bg-violet-500' }
 const CHANNEL_TINT  = {
   whatsapp: 'bg-green-100 text-green-700',
   sms:      'bg-violet-100 text-violet-700',
@@ -22,11 +24,56 @@ const CHANNEL_TINT  = {
 
 function initials(name, phone) {
   if (name) return name.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase()
-  return (phone ?? '?')[1] ?? '?'
+  // Sin nombre: las 2 primeras cifras del número NACIONAL (995 241 264 → "99"),
+  // no el primer dígito del código de país (antes salía "5" para todos los +51).
+  if (!phone) return '?'
+  const natl = nationalNumber(phone, resolveCountry({ phone })).replace(/\D/g, '')
+  return natl.slice(0, 2) || '?'
+}
+
+// Color de avatar estable por contacto (mismo contacto = mismo color), como en
+// WhatsApp/Gmail. El canal ya lo indica la insignia, así que el avatar puede variar.
+const AVATAR_COLORS = [
+  'bg-navy-100 text-navy-700',
+  'bg-sky-100 text-sky-800',
+  'bg-emerald-100 text-emerald-800',
+  'bg-amber-100 text-amber-800',
+  'bg-rose-100 text-rose-800',
+  'bg-violet-100 text-violet-800',
+  'bg-teal-100 text-teal-800',
+  'bg-orange-100 text-orange-800',
+]
+function avatarColor(seed) {
+  const s = String(seed ?? '')
+  let h = 0
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0
+  return AVATAR_COLORS[h % AVATAR_COLORS.length]
 }
 function formatNational(n) {
   if (!n) return ''
   return String(n).replace(/\D/g, '').replace(/(\d{3})(?=\d)/g, '$1 ').trim()
+}
+// "+51936109504" → "+51 936 109 504" (código de país separado del número).
+function formatPhone(phone) {
+  if (!phone) return ''
+  const c = resolveCountry({ phone })
+  if (!c) return phone
+  return `${c.dial} ${formatNational(nationalNumber(phone, c))}`
+}
+// Teléfono con bandera, código de país y número en bloques. Al pasar el mouse
+// muestra el país; con showCountry lo escribe al lado.
+function PhoneLabel({ phone, showCountry = false, className }) {
+  if (!phone) return null
+  const c = resolveCountry({ phone })
+  if (!c) return <span className={cn('tabular-nums', className)}>{phone}</span>
+  return (
+    <span className={cn('inline-flex items-center gap-1.5', className)} title={`${c.name} (${c.dial})`}>
+      <Flag code={c.code} className="h-3 w-4" />
+      <span className="font-semibold">{c.dial}</span>
+      <span className="tabular-nums">{formatNational(nationalNumber(phone, c))}</span>
+      {showCountry && <span className="text-muted-foreground">· {c.name}</span>}
+    </span>
+  )
 }
 function fullContactPhone(c) {
   if (!c) return null
@@ -89,7 +136,7 @@ function timeLabel(dateStr) {
 
 function Avatar({ name, phone, channel, size = 'md' }) {
   const sz  = size === 'sm' ? 'w-9 h-9 text-xs' : size === 'lg' ? 'w-16 h-16 text-2xl' : 'w-11 h-11 text-sm'
-  const clr = channel === 'sms' ? 'bg-violet-100 text-violet-700' : 'bg-green-100 text-green-700'
+  const clr = avatarColor(phone || name)
   return (
     <div className={`${sz} ${clr} rounded-full flex items-center justify-center font-bold shrink-0`}>
       {initials(name, phone)}
@@ -98,10 +145,9 @@ function Avatar({ name, phone, channel, size = 'md' }) {
 }
 
 function ChannelBadge({ channel, className }) {
-  const Icon = channel === 'sms' ? Smartphone : MessageCircle
   return (
     <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium', CHANNEL_TINT[channel] ?? 'bg-muted text-muted-foreground', className)}>
-      <Icon size={11} strokeWidth={1.75} /> {CHANNEL_LABEL[channel] ?? channel}
+      <ChannelLogo channel={channel} size={13} decorative /> {CHANNEL_LABEL[channel] ?? channel}
     </span>
   )
 }
@@ -199,13 +245,13 @@ function NewMessageModal({ onClose, onSent, initialChannel, initialPhone, initia
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">Canal</label>
             <div className="flex gap-2">
-              {[{ ch: 'whatsapp', lbl: 'WhatsApp', Icon: MessageCircle }, { ch: 'sms', lbl: 'SMS', Icon: Smartphone }].map(({ ch, lbl, Icon }) => (
+              {[{ ch: 'whatsapp', lbl: 'WhatsApp', Icon: WhatsAppIcon }, { ch: 'sms', lbl: 'SMS', Icon: SmsIcon }].map(({ ch, lbl, Icon }) => (
                 <button key={ch} type="button" onClick={() => { setChannel(ch); setError(null) }}
                   className={cn('flex flex-1 items-center justify-center gap-2 rounded-xl border-2 py-2.5 text-sm font-medium transition-colors',
                     channel === ch
                       ? ch === 'whatsapp' ? 'border-green-500 bg-green-50 text-green-700' : 'border-violet-500 bg-violet-50 text-violet-700'
                       : 'border-border text-muted-foreground hover:bg-muted/60')}>
-                  <Icon size={15} strokeWidth={1.75} />{lbl}
+                  <Icon size={18} decorative />{lbl}
                 </button>
               ))}
             </div>
@@ -404,7 +450,7 @@ function PanelRow({ icon: Icon, label, children }) {
   )
 }
 
-function ContactPanel({ conversation, messages, onNewMessage, onClose }) {
+function ContactPanel({ conversation, messages, onClose }) {
   const [contact, setContact] = useState(null)
   useEffect(() => {
     if (!conversation?.contact_phone) { setContact(null); return }
@@ -418,28 +464,26 @@ function ContactPanel({ conversation, messages, onNewMessage, onClose }) {
     ? [contact.first_name, contact.last_name].filter(Boolean).join(' ')
     : conversation.contact_name ?? ''
   const convCountry = resolveCountry({ phone: conversation.contact_phone })
-  const inCount  = messages.filter(m => m.direction === 'inbound').length
-  const outCount = messages.filter(m => m.direction === 'outbound').length
+  // Totales del servidor: en el cliente solo está la última página de mensajes.
+  const inCount  = conversation.received_count ?? messages.filter(m => m.direction === 'inbound').length
+  const outCount = conversation.sent_count     ?? messages.filter(m => m.direction === 'outbound').length
   const started  = conversation.created_at
     ? new Date(conversation.created_at).toLocaleDateString('es', { day: '2-digit', month: 'short', year: 'numeric' })
     : null
 
   return (
-    <div className="flex w-80 shrink-0 flex-col overflow-y-auto border-l bg-card">
+    <div className="flex w-80 shrink-0 flex-col overflow-y-auto rounded-2xl bg-card shadow-sm ring-1 ring-slate-200/60">
       {/* Cabecera */}
       <div className="border-b p-5 text-center">
         <div className="mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-2xl bg-jungle-green-600 text-2xl font-bold text-white shadow-lg shadow-jungle-green-600/20">
           {initials(name, conversation.contact_phone)}
         </div>
-        <p className="font-semibold text-foreground">{name || (conversation.is_group ? 'Grupo' : conversation.contact_phone)}</p>
+        <p className="font-semibold text-foreground">{name || (conversation.is_group ? 'Grupo' : formatPhone(conversation.contact_phone))}</p>
         <div className="mt-1 flex items-center justify-center gap-1.5 text-sm text-muted-foreground">
           {conversation.is_group ? (
-            <span className="inline-flex items-center gap-1">👥 Grupo</span>
+            <GrupoLabel />
           ) : (
-            <>
-              {convCountry && <Flag code={convCountry.code} className="h-3 w-4" />}
-              <span className="font-mono">{conversation.contact_phone}</span>
-            </>
+            <PhoneLabel phone={conversation.contact_phone} showCountry className="text-foreground/80" />
           )}
         </div>
         <div className="mt-2.5 flex items-center justify-center gap-2">
@@ -455,12 +499,12 @@ function ContactPanel({ conversation, messages, onNewMessage, onClose }) {
         <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Conversación</p>
         <PanelRow icon={PhoneCall} label="Cuenta usada">
           {conversation.account_name
-            ? <span>{conversation.account_name} {conversation.account_phone && <span className="font-mono text-xs text-muted-foreground">· {conversation.account_phone}</span>}</span>
+            ? <span>{conversation.account_name} {conversation.account_phone && <span className="text-xs tabular-nums text-muted-foreground">· {formatPhone(conversation.account_phone)}</span>}</span>
             : <span className="text-muted-foreground">—</span>}
         </PanelRow>
         {started && <PanelRow icon={Clock} label="Iniciada">{started}</PanelRow>}
         <PanelRow icon={MessageCircle} label="Mensajes">
-          <span>{messages.length} <span className="text-xs text-muted-foreground">· {inCount} recibidos · {outCount} enviados</span></span>
+          <span>{inCount + outCount} <span className="text-xs text-muted-foreground">· {inCount} recibidos · {outCount} enviados</span></span>
         </PanelRow>
       </div>
 
@@ -504,19 +548,6 @@ function ContactPanel({ conversation, messages, onNewMessage, onClose }) {
         </div>
       )}
 
-      {/* Acciones rápidas */}
-      <div className="space-y-2 p-4">
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Enviar mensaje</p>
-        <button onClick={() => onNewMessage('whatsapp', conversation.contact_phone)}
-          className="flex w-full items-center gap-2 rounded-xl bg-jungle-green-50 px-3 py-2.5 text-sm font-medium text-jungle-green-700 transition-colors hover:bg-jungle-green-100">
-          <MessageCircle size={15} strokeWidth={1.75} /> WhatsApp <span className="ml-auto text-xs">Enviar →</span>
-        </button>
-        <button onClick={() => onNewMessage('sms', conversation.contact_phone)}
-          className="flex w-full items-center gap-2 rounded-xl bg-blue-50 px-3 py-2.5 text-sm font-medium text-blue-700 transition-colors hover:bg-blue-100">
-          <Smartphone size={15} strokeWidth={1.75} /> SMS <span className="ml-auto text-xs">Enviar →</span>
-        </button>
-      </div>
-
       {/* Ver 360 / agregar */}
       <div className="mt-auto border-t p-4">
         {contact ? (
@@ -526,7 +557,8 @@ function ContactPanel({ conversation, messages, onNewMessage, onClose }) {
         ) : (
           <div className="rounded-xl border border-amber-100 bg-amber-50 p-3 text-xs text-amber-700">
             Este número no está en tus listas de contactos.
-            <a href="/dashboard/contacts" className="mt-1 block font-medium underline">Agregar a contactos →</a>
+            <a href={`/dashboard/contacts?nuevo=1&telefono=${encodeURIComponent(conversation.contact_phone ?? '')}&nombre=${encodeURIComponent(conversation.contact_name ?? '')}`}
+              className="mt-1 block font-medium underline">Agregar a contactos →</a>
           </div>
         )}
       </div>
@@ -535,33 +567,50 @@ function ContactPanel({ conversation, messages, onNewMessage, onClose }) {
 }
 
 // ── Renderizador de media ────────────────────────────────────────────────────
+// Aviso limpio (sin emojis) cuando el adjunto no se pudo descargar de WhatsApp.
+function MediaNoDisponible({ Icon, texto, isOut }) {
+  return (
+    <div className={cn('mb-1 flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs',
+      isOut ? 'bg-white/10 text-navy-100' : 'bg-slate-100 text-slate-500')}>
+      <Icon size={16} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+      <span>{texto}</span>
+    </div>
+  )
+}
+
 function MediaContent({ msg, isOut }) {
   if (!msg.media_url && !msg.media_type) return null
   const url  = msg.media_url
   const type = msg.media_type ?? 'image'
 
-  if (type === 'image' || type === 'sticker') {
+  // Sticker: como en WhatsApp, sin burbuja ni recorte (fondo transparente).
+  if (type === 'sticker') {
     return url
-      ? <img src={url} alt="imagen" className="mb-1 max-h-[300px] max-w-[240px] cursor-pointer rounded-xl object-cover" onClick={() => window.open(url, '_blank')} />
-      : <div className="mb-1 flex h-32 w-48 items-center justify-center rounded-xl bg-black/10 text-2xl">🖼️</div>
+      ? <img src={url} alt="Sticker" loading="lazy" className="h-36 w-36 object-contain" />
+      : <MediaNoDisponible Icon={Sticker} texto="Sticker no disponible" isOut={isOut} />
+  }
+  if (type === 'image') {
+    return url
+      ? <img src={url} alt="Foto" loading="lazy" className="mb-1 max-h-[300px] max-w-[240px] cursor-pointer rounded-xl object-cover" onClick={() => window.open(url, '_blank')} />
+      : <MediaNoDisponible Icon={ImageIcon} texto="Foto no disponible" isOut={isOut} />
   }
   if (type === 'audio') {
     return url
-      ? <audio controls src={url} className="mb-1 max-w-[240px]" style={{ height: 36 }} />
-      : <div className={`mb-1 flex items-center gap-2 rounded-xl px-3 py-2 ${isOut ? 'bg-jungle-green-500' : 'bg-muted'}`}><Mic size={16} strokeWidth={1.75} className={isOut ? 'text-white' : 'text-muted-foreground'} /><span className={`text-xs ${isOut ? 'text-jungle-green-100' : 'text-muted-foreground'}`}>Mensaje de voz</span></div>
+      ? <audio controls preload="none" src={url} className="mb-1 max-w-[240px]" style={{ height: 36 }} />
+      : <MediaNoDisponible Icon={Mic} texto="Audio no disponible" isOut={isOut} />
   }
   if (type === 'video') {
     return url
-      ? <video controls src={url} className="mb-1 max-h-[200px] max-w-[240px] rounded-xl" />
-      : <div className="mb-1 flex h-32 w-48 items-center justify-center rounded-xl bg-black/10 text-2xl">🎥</div>
+      ? <video controls preload="metadata" src={url} className="mb-1 max-h-[200px] max-w-[240px] rounded-xl" />
+      : <MediaNoDisponible Icon={Video} texto="Video no disponible" isOut={isOut} />
   }
   if (type === 'document') {
     return (
       <a href={url ?? '#'} target="_blank" rel="noreferrer"
-        className={`mb-1 flex items-center gap-2 rounded-xl px-3 py-2 no-underline ${isOut ? 'bg-jungle-green-500' : 'bg-muted'}`}>
+        className={cn('mb-1 flex items-center gap-2 rounded-xl px-3 py-2 no-underline', isOut ? 'bg-white/10' : 'bg-muted')}>
         <FileText size={16} strokeWidth={1.75} className={isOut ? 'text-white' : 'text-muted-foreground'} />
-        <span className={`max-w-[160px] truncate text-xs font-medium ${isOut ? 'text-white' : 'text-foreground'}`}>{msg.media_caption || 'Documento'}</span>
-        {url && <Download size={13} strokeWidth={1.75} className={isOut ? 'text-jungle-green-100' : 'text-muted-foreground'} />}
+        <span className={cn('max-w-[160px] truncate text-xs font-medium', isOut ? 'text-white' : 'text-foreground')}>{msg.media_caption || 'Documento'}</span>
+        {url && <Download size={13} strokeWidth={1.75} className={isOut ? 'text-navy-100' : 'text-muted-foreground'} />}
       </a>
     )
   }
@@ -574,30 +623,70 @@ function MediaContent({ msg, isOut }) {
 //   delivered (llegó al device)   →  ✓✓ gris
 //   read     (el contacto lo leyó)→  ✓✓ azul, un poco más juntas
 //   failed   (rebote)             →  ! rojo
-function MessageStatus({ status }) {
-  // El color se hereda del contenedor (text-jungle-green-100 dentro de la burbuja
-  // verde, text-muted-foreground en el sidebar). Solo el 'read' fuerza azul.
+// Orden de los acuses: nunca se retrocede (un ✓ tardío no pisa un ✓✓ azul).
+const ESTADO_RANK = { sending: 0, sent: 1, delivered: 2, read: 3 }
+function mejorEstado(a, b) {
+  if (!a) return b
+  if (!b) return a
+  return (ESTADO_RANK[b] ?? -1) > (ESTADO_RANK[a] ?? -1) ? b : a
+}
+
+// Vista previa del último mensaje en la bandeja, estilo WhatsApp Web: si es un
+// adjunto, icono fino del tipo + "Foto" / "Audio" / "Video" / "Documento"
+// (o el pie de foto si lo tiene). Nunca un emoji (en Windows se ven mal).
+const MEDIA_PREVIEW = {
+  image:    { Icon: ImageIcon, label: 'Foto' },
+  video:    { Icon: Video,     label: 'Video' },
+  audio:    { Icon: Mic,       label: 'Audio' },
+  document: { Icon: FileText,  label: 'Documento' },
+  sticker:  { Icon: Sticker,   label: 'Sticker' },
+}
+function LastMessagePreview({ body, mediaType, caption }) {
+  const texto = (body ?? '').trim() || (caption ?? '').trim()
+  const media = mediaType ? (MEDIA_PREVIEW[mediaType] ?? { Icon: FileText, label: 'Archivo' }) : null
+  if (!media) return <span className="truncate">{texto || 'Mensaje'}</span>
+  return (
+    <span className="flex min-w-0 items-center gap-1">
+      <media.Icon size={14} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+      <span className="truncate">{texto || media.label}</span>
+    </span>
+  )
+}
+
+// readColor: color del "visto" (en la burbuja índigo va cian brillante para que
+// contraste; en la lista blanca, azul cielo). dimUnread: atenúa ✓ y ✓✓ no leídos
+// para que el cambio a "visto" se note de un vistazo.
+function MessageStatus({ status, readColor = '#0ea5e9', strokeWidth = 1.6, dimUnread = false, error = null }) {
+  // El color se hereda del contenedor (text-navy-100 dentro de la burbuja
+  // índigo, text-muted-foreground en la lista). Solo el 'read' fuerza su color.
+  const atenuado = dimUnread && status !== 'read' ? 'opacity-60' : ''
   if (status === 'failed') {
-    return <span className="text-xs font-bold text-red-400" title="Error al enviar">!</span>
+    return <span className="text-xs font-bold text-red-400" title={error ? `No se entregó: ${error}` : 'Error al enviar'}>!</span>
   }
   if (status === 'sending' || !status) {
     return <Clock size={13} strokeWidth={1.75} className="opacity-70" title="Enviando…" />
   }
+  // Trazo fino y redondeado (estilo WhatsApp). El doble check lleva el segundo
+  // check desplazado ~6px y solo con la punta del brazo corto, para que se lean
+  // como dos checks separados y no como una sola marca gruesa.
+  const trazo = { fill: 'none', stroke: 'currentColor', strokeWidth, strokeLinecap: 'round', strokeLinejoin: 'round' }
   if (status === 'sent') {
-    // Un solo check
     return (
-      <svg viewBox="0 0 16 11" width="16" height="11" title="Enviado" aria-label="Enviado">
-        <path fill="currentColor" d="M11.071 1.0L4.95 7.121 1.929 4.1.515 5.514l4.435 4.435L12.485 2.414z" />
+      <svg viewBox="0 0 14 11" width="14" height="11" className={cn('shrink-0', atenuado)} role="img" aria-label="Enviado">
+        <title>Enviado</title>
+        <path {...trazo} d="M1.5 5.8 4.6 8.9 12.2 1.6" />
       </svg>
     )
   }
   if (status === 'delivered' || status === 'read') {
-    // Dos checks superpuestos (estilo WhatsApp). En 'read' forzamos azul WhatsApp.
-    const sty = status === 'read' ? { color: '#53bdeb' } : undefined
+    // En 'read' forzamos el azul de "visto".
+    const sty = status === 'read' ? { color: readColor } : undefined
+    const etiqueta = status === 'read' ? 'Visto' : 'Entregado'
     return (
-      <svg viewBox="0 0 18 11" width="18" height="11" style={sty} title={status === 'read' ? 'Visto' : 'Entregado'} aria-label={status}>
-        <path fill="currentColor" d="M11.071 1.0L4.95 7.121 1.929 4.1.515 5.514l4.435 4.435L12.485 2.414z" />
-        <path fill="currentColor" transform="translate(4 0)" d="M11.071 1.0L4.95 7.121 1.929 4.1.515 5.514l4.435 4.435L12.485 2.414z" />
+      <svg viewBox="0 0 20 11" width="19" height="11" style={sty} className={cn('shrink-0', atenuado)} role="img" aria-label={etiqueta}>
+        <title>{etiqueta}</title>
+        <path {...trazo} d="M1.5 5.8 4.6 8.9 12.2 1.6" />
+        <path {...trazo} d="M9.5 8.1 10.3 8.9 17.9 1.6" />
       </svg>
     )
   }
@@ -637,14 +726,19 @@ const ROLE_FILTERS = [
 ]
 const CHANNEL_FILTERS = [
   { key: '',         label: 'Todos', Icon: null },
-  { key: 'whatsapp', label: 'WhatsApp', Icon: MessageCircle },
-  { key: 'sms',      label: 'SMS', Icon: Smartphone },
+  { key: 'whatsapp', label: 'WhatsApp', Icon: WhatsAppIcon },
+  { key: 'sms',      label: 'SMS', Icon: SmsIcon },
 ]
 
 export default function InboxPage() {
   const [conversations, setConversations] = useState([])
   const [selected, setSelected]           = useState(null)
   const [messages, setMessages]           = useState([])
+  // Paginación (scroll hacia arriba, como WhatsApp Web)
+  const [hasMore, setHasMore]             = useState(false)
+  const [loadingOlder, setLoadingOlder]   = useState(false)
+  const messagesBoxRef  = useRef(null)
+  const restoreScrollRef = useRef(null) // { height, top } para no saltar al anteponer
   const [replyText, setReplyText]         = useState('')
   const [sending, setSending]             = useState(false)
   const [channelFilter, setChannelFilter] = useState('')
@@ -665,11 +759,26 @@ export default function InboxPage() {
   const [attachPreview, setAttachPreview] = useState(null)
   const [uploading, setUploading]         = useState(false)
   const [presence, setPresence]           = useState(null) // { presence, last_seen_at }
+  const [senderStatus, setSenderStatus]   = useState(null) // { online, message } del número "Desde"
+  const [sendError, setSendError]         = useState(null) // error del último envío (en línea, sin alert)
   const [showAiSummary, setShowAiSummary]       = useState(false)
   const [aiSummaryLoading, setAiSummaryLoading] = useState(false)
   const [aiSummaryError, setAiSummaryError]     = useState(null)
   const [aiSummaryText, setAiSummaryText]       = useState(null)
   const [statusActionError, setStatusActionError] = useState(null)
+  // Usuario actual (asesor = tiene member_id) y asesor a cargo de cada chat.
+  const [me, setMe]                       = useState(null)
+  const myMemberId                        = me?.member_id ?? null
+  const myMemberIdRef                     = useRef(null)
+  const [assignBusy, setAssignBusy]       = useState(false)
+  const [aviso, setAviso]                 = useState(null) // p. ej. "Ana tomó el chat que tenías abierto"
+  // Último acuse conocido por message_id (✓ / ✓✓ / ✓✓ azul), para no perderlo
+  // cuando llega por SSE antes que el mensaje mismo.
+  const estadosRef = useRef(new Map())
+  const conEstadoConocido = useCallback(msg => {
+    const conocido = estadosRef.current.get(msg.id)
+    return conocido ? { ...msg, status: mejorEstado(msg.status, conocido) } : msg
+  }, [])
 
   const loadConversations = useCallback(() => {
     const params = new URLSearchParams()
@@ -681,6 +790,11 @@ export default function InboxPage() {
   }, [channelFilter, statusFilter, accountFilter, roleFilter])
 
   useEffect(() => { loadConversations() }, [loadConversations])
+
+  useEffect(() => {
+    api.get('/auth/me').then(r => setMe(r.data)).catch(() => {})
+  }, [])
+  useEffect(() => { myMemberIdRef.current = myMemberId }, [myMemberId])
 
   // Cuentas (números) disponibles para el filtro "vía"
   useEffect(() => {
@@ -704,14 +818,42 @@ export default function InboxPage() {
     let es = null
     let pollFallback = null
     let cerrado = false
+    let huboCorte = false
+
+    // Trae de la BD la bandeja y los mensajes del chat abierto (sin bajar ningún
+    // check que ya se haya pintado en vivo).
+    function resincronizar() {
+      loadConversations()
+      const convId = selectedIdRef.current
+      if (!convId) return
+      api.get(`/conversations/${convId}`).then(r => {
+        if (selectedIdRef.current !== convId) return   // cambió de chat mientras tanto
+        const delServidor = (r.data.messages ?? []).map(conEstadoConocido)
+        setMessages(prev => {
+          const actual = new Map(prev.map(m => [m.id, m.status]))
+          const pagina = delServidor.map(m => actual.has(m.id) ? { ...m, status: mejorEstado(m.status, actual.get(m.id)) } : m)
+          // El servidor solo devuelve la ÚLTIMA página: se conservan los mensajes más
+          // antiguos ya cargados con el scroll (los anteriores al primero de la página).
+          const primero = pagina[0]?.created_at
+          const idsPagina = new Set(pagina.map(m => m.id))
+          const antiguos = primero
+            ? prev.filter(m => !idsPagina.has(m.id) && !m.temporal && new Date(m.created_at) < new Date(primero))
+            : []
+          return [...antiguos, ...pagina]
+        })
+      }).catch(() => {})
+    }
 
     function aplicarEventoMensajeNuevo(payload) {
       const convId = payload.conversation_id
-      const msg    = payload.message
+      // Si su acuse (✓✓) llegó antes que el mensaje, se aplica aquí.
+      const msg    = payload.message ? conEstadoConocido(payload.message) : payload.message
       // Si la conv abierta es la del mensaje, lo agrego al stream sin pedir nada.
       if (selectedIdRef.current === convId && msg) {
         setMessages(prev => {
-          if (prev.some(m => m.id === msg.id)) return prev
+          if (prev.some(m => m.id === msg.id)) {
+            return prev.map(m => m.id === msg.id ? { ...m, status: mejorEstado(m.status, msg.status) } : m)
+          }
           setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 50)
           return [...prev, msg]
         })
@@ -723,9 +865,12 @@ export default function InboxPage() {
           if (idx < 0) { loadConversations(); return prev } // no la tenemos cargada, fallback
           const c = {
             ...prev[idx],
+            last_message_id: msg.id,
             last_body:      msg.body,
+            last_media_type: msg.media_type ?? null,
+            last_media_caption: msg.media_caption ?? null,
             last_direction: msg.direction,
-            last_status:    msg.status,
+            last_status:    prev[idx].last_message_id === msg.id ? mejorEstado(prev[idx].last_status, msg.status) : msg.status,
             last_message_at: msg.created_at ?? new Date().toISOString(),
             unread_count:   msg.direction === 'inbound' && selectedIdRef.current !== convId
                               ? (prev[idx].unread_count ?? 0) + 1
@@ -741,12 +886,23 @@ export default function InboxPage() {
 
     function aplicarEventoEstado(payload) {
       const { message_id, conversation_id, status, delivered_at, read_at } = payload
+      // Se recuerda el último acuse por mensaje: si llega antes que el propio
+      // mensaje (SSE o respuesta del POST), se aplica cuando éste aparezca.
+      const cache = estadosRef.current
+      cache.set(message_id, mejorEstado(cache.get(message_id), status))
+      if (cache.size > 1000) cache.delete(cache.keys().next().value)
+
       setMessages(prev => prev.map(m =>
-        m.id === message_id ? { ...m, status, delivered_at, read_at } : m
+        m.id === message_id
+          ? { ...m, status: mejorEstado(m.status, status), delivered_at: delivered_at ?? m.delivered_at, read_at: read_at ?? m.read_at }
+          : m
       ))
-      // Sincroniza el sidebar: si este msg es el último de la conv, refleja el ✓/✓✓/✓✓ azul.
+      // Sidebar: solo si ESTE mensaje es el último de la conversación (si no, un
+      // acuse de un mensaje viejo pintaría ✓✓ sobre el último).
       setConversations(prev => prev.map(c =>
-        c.id === conversation_id ? { ...c, last_status: status } : c
+        c.id === conversation_id && c.last_message_id === message_id
+          ? { ...c, last_status: mejorEstado(c.last_status, status) }
+          : c
       ))
     }
 
@@ -754,6 +910,31 @@ export default function InboxPage() {
       setConversations(prev => prev.map(c =>
         c.id === payload.conversation_id ? { ...c, unread_count: 0 } : c
       ))
+    }
+
+    // Cambió el asesor a cargo de un chat (alguien lo tomó, o asignación automática).
+    function aplicarAsignacion(p) {
+      // Solo cambia la etiqueta "quién lo atiende": el chat sigue abierto y se
+      // puede seguir escribiendo.
+      if (selectedIdRef.current === p.conversation_id) {
+        setSelected(s => s && s.id === p.conversation_id
+          ? { ...s, assigned_member_id: p.assigned_member_id, assigned_member_name: p.assigned_member_name }
+          : s)
+      }
+      loadConversations()
+    }
+
+    // Cambiaron los asesores de un número: recalcular lo que se ve.
+    function aplicarCambioAsesores() {
+      loadConversations()
+      const convId = selectedIdRef.current
+      if (!convId) return
+      api.get(`/conversations/${convId}`).catch(err => {
+        if (err.response?.status === 404 && selectedIdRef.current === convId) {
+          setSelected(null); setMessages([])
+          setAviso('Ya no tienes acceso al chat que tenías abierto.')
+        }
+      })
     }
 
     function aplicarPresencia(payload) {
@@ -772,19 +953,18 @@ export default function InboxPage() {
         es.addEventListener('message:status',  e => aplicarEventoEstado(JSON.parse(e.data)))
         es.addEventListener('conversation:read', e => aplicarEventoConvLeida(JSON.parse(e.data)))
         es.addEventListener('presence:update', e => aplicarPresencia(JSON.parse(e.data)))
+        es.addEventListener('conversation:assigned', e => aplicarAsignacion(JSON.parse(e.data)))
+        es.addEventListener('account:members', () => aplicarCambioAsesores())
         es.onerror = () => {
+          huboCorte = true
           // EventSource reintenta solo. Si lo hace muchas veces, activamos fallback de polling
           // mientras tanto para no quedar a ciegas.
-          if (!pollFallback) {
-            pollFallback = setInterval(() => {
-              loadConversations()
-              const convId = selectedIdRef.current
-              if (convId) api.get(`/conversations/${convId}`).then(r => setMessages(r.data.messages ?? [])).catch(() => {})
-            }, 60000)
-          }
+          if (!pollFallback) pollFallback = setInterval(resincronizar, 60000)
         }
         es.onopen = () => {
           if (pollFallback) { clearInterval(pollFallback); pollFallback = null }
+          // Tras un corte, lo emitido mientras tanto se perdió → traerlo de la BD.
+          if (huboCorte) { huboCorte = false; resincronizar() }
         }
       } catch {}
     }
@@ -796,7 +976,10 @@ export default function InboxPage() {
         es?.close(); es = null
         if (pollFallback) { clearInterval(pollFallback); pollFallback = null }
       } else if (!es) {
-        loadConversations() // refresco al volver
+        // Mientras la pestaña estuvo oculta el stream estaba cerrado: los acuses
+        // (✓✓ / azul) y mensajes de ese lapso se perdieron. Se resincronizan la
+        // bandeja Y el chat abierto (antes solo la bandeja → chat desfasado).
+        resincronizar()
         abrir()
       }
     }
@@ -816,14 +999,60 @@ export default function InboxPage() {
     selectedRef.current = selected ?? null
   }, [selected])
 
+  // Estado REAL del número que responde (el "Desde"): se consulta al abrir el
+  // chat y cada 30 s. Si no está conectado, la línea "Desde" se pinta en rojo.
+  useEffect(() => {
+    const id = selected?.id
+    if (!id) { setSenderStatus(null); return }
+    let vivo = true
+    const consultar = () => api.get(`/conversations/${id}/sender-status`)
+      .then(r => { if (vivo && selectedIdRef.current === id) setSenderStatus(r.data) })
+      .catch(() => {})
+    consultar()
+    const t = setInterval(consultar, 30000)
+    return () => { vivo = false; clearInterval(t) }
+  }, [selected?.id])
+
+  // Tomar el chat abierto: queda a mi cargo (aunque lo tuviera otro asesor). Es
+  // solo una marca de quién lo atiende; nadie pierde acceso al chat.
+  async function tomarChat() {
+    if (!selected) return
+    setStatusActionError(null); setAssignBusy(true)
+    try {
+      const r = await api.post(`/conversations/${selected.id}/take`)
+      const nuevo = r.data?.assigned_member_id ?? myMemberId
+      setSelected(s => s ? { ...s, assigned_member_id: nuevo, assigned_member_name: me?.name ?? null } : s)
+      loadConversations()
+    } catch (err) {
+      setStatusActionError(err.response?.data?.error ?? err.message)
+    } finally {
+      setAssignBusy(false)
+    }
+  }
+
+  // Enlace directo a un chat (?c=<id>), p. ej. desde la ficha 360° del contacto.
+  // Se lee de window.location para no exigir un Suspense por useSearchParams.
+  useEffect(() => {
+    const convId = new URLSearchParams(window.location.search).get('c')
+    if (!convId) return
+    openConversation({ id: convId }).catch(() => {})
+    // Limpia el parámetro para que recargar no vuelva a forzar ese chat.
+    window.history.replaceState(null, '', window.location.pathname)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   async function openConversation(conv) {
+    setAviso(null)
     setSelected(conv)
+    setSenderStatus(null); setSendError(null)
+    setHasMore(false); restoreScrollRef.current = null
     setPresence(null) // reset hasta confirmar
     setShowAiSummary(false); setAiSummaryText(null); setAiSummaryError(null) // reset resumen IA al cambiar de chat
     setStatusActionError(null)
     const r = await api.get(`/conversations/${conv.id}`)
     setSelected(r.data)
     setMessages(r.data.messages ?? [])
+    setHasMore(!!r.data.has_more)
     // Marca inbound como leídos POR el operador. El backend además emite
     // conversation:read para sincronizar otras pestañas / agentes.
     api.post(`/conversations/${conv.id}/read`).catch(() => {})
@@ -835,6 +1064,56 @@ export default function InboxPage() {
     }
     setTimeout(() => { messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }); inputRef.current?.focus() }, 100)
   }
+
+  // ── Scroll hacia arriba: cargar la página anterior (como WhatsApp Web) ──────
+  const cargandoAnterioresRef = useRef(false)
+  async function loadOlder() {
+    const convId = selectedIdRef.current
+    if (!convId || !hasMore || cargandoAnterioresRef.current) return
+    const primero = messages.find(m => !m.temporal)
+    if (!primero) return
+    cargandoAnterioresRef.current = true
+    setLoadingOlder(true)
+    try {
+      const r = await api.get(`/conversations/${convId}/messages`, { params: { before: primero.id, limit: 50 } })
+      if (selectedIdRef.current !== convId) return   // cambió de chat mientras tanto
+      const el = messagesBoxRef.current
+      // Recordar la altura antes de anteponer: así la vista no salta.
+      if (el) restoreScrollRef.current = { height: el.scrollHeight, top: el.scrollTop }
+      const anteriores = (r.data.messages ?? []).map(conEstadoConocido)
+      setMessages(prev => {
+        const ids = new Set(prev.map(m => m.id))
+        return [...anteriores.filter(m => !ids.has(m.id)), ...prev]
+      })
+      setHasMore(!!r.data.has_more)
+    } catch {
+      /* error de red: se reintenta al volver a subir */
+    } finally {
+      cargandoAnterioresRef.current = false
+      setLoadingOlder(false)
+    }
+  }
+
+  function onMessagesScroll(e) {
+    // Cerca del tope → traer los anteriores.
+    if (e.currentTarget.scrollTop < 150) loadOlder()
+  }
+
+  // Tras anteponer mensajes, mantener a la vista el mismo mensaje que se veía.
+  useLayoutEffect(() => {
+    const el = messagesBoxRef.current
+    const r = restoreScrollRef.current
+    if (!el || !r) return
+    el.scrollTop = el.scrollHeight - r.height + r.top
+    restoreScrollRef.current = null
+  }, [messages])
+
+  // Si la primera página no llena la pantalla (no hay scroll posible), seguir
+  // cargando anteriores hasta llenarla o hasta el inicio de la conversación.
+  useEffect(() => {
+    const el = messagesBoxRef.current
+    if (el && hasMore && !loadingOlder && el.scrollHeight <= el.clientHeight + 10) loadOlder()
+  }, [messages, hasMore, loadingOlder]) // eslint-disable-line react-hooks/exhaustive-deps
 
   async function handleFileSelect(e) {
     const file = e.target.files?.[0]
@@ -849,6 +1128,8 @@ export default function InboxPage() {
     e.preventDefault()
     if (!replyText.trim() && !attachPreview) return
     if (!selected) return
+    if (senderStatus?.online === false) return // número desconectado: no se envía
+    setSendError(null)
     setSending(true)
     try {
       let mediaUrl = null, mediaType = null, mediaCaption = null
@@ -867,11 +1148,30 @@ export default function InboxPage() {
       setReplyText(''); clearAttach()
       // Agrega el msg al stream sin esperar el SSE (que igual llegará y se dedupa por id).
       if (r?.data?.id) {
-        setMessages(prev => prev.some(m => m.id === r.data.id) ? prev : [...prev, r.data])
+        const nuevo = conEstadoConocido(r.data)
+        setMessages(prev => prev.some(m => m.id === nuevo.id)
+          ? prev.map(m => m.id === nuevo.id ? { ...m, status: mejorEstado(m.status, nuevo.status) } : m)
+          : [...prev, nuevo])
       }
       setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100)
     } catch (err) {
-      alert('Error: ' + (err.response?.data?.error ?? err.message))
+      const d = err.response?.data
+      const msg = d?.error ?? err.message
+      // El intento fallido NO se guarda en la BD: se muestra solo ahora, como
+      // burbuja temporal con "!" (al refrescar desaparece, como en WhatsApp).
+      const texto = replyText.trim()
+      setMessages(prev => [...prev, {
+        id: `tmp-${Date.now()}`, temporal: true,
+        direction: 'outbound', channel: selected.channel,
+        body: attachPreview ? (texto || attachPreview.filename) : texto,
+        status: 'failed', error_message: msg,
+        created_at: new Date().toISOString(),
+      }])
+      setReplyText(''); clearAttach()
+      setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 50)
+      // Teléfono desconectado → la línea "Desde" pasa a rojo de inmediato.
+      if (/no est[aá] conectado/i.test(msg)) setSenderStatus({ online: false, reason: 'disconnected', message: msg })
+      setSendError(msg)
     } finally { setSending(false); setUploading(false) }
   }
 
@@ -945,17 +1245,18 @@ export default function InboxPage() {
   }
 
   return (
-    <div className="-m-6 flex overflow-hidden" style={{ height: 'calc(100vh - 49px)' }}>
+    <div className="-m-4 flex gap-3 overflow-hidden p-3 sm:-m-6" style={{ height: 'calc(100vh - 64px)' }}>
+      {/* Columnas como tarjetas flotantes sobre el fondo gris del layout. */}
 
       {/* ── Panel izquierdo: lista ── */}
-      <div className="flex w-[340px] shrink-0 flex-col border-r bg-card">
+      <div className="flex w-[340px] shrink-0 flex-col overflow-hidden rounded-2xl bg-card shadow-sm ring-1 ring-slate-200/60">
         {/* Título */}
         <div className="flex items-center justify-between px-4 pb-2 pt-4">
           <div className="flex items-center gap-2">
             <h2 className="text-[15px] font-semibold tracking-tight text-foreground">Bandeja de entrada</h2>
-            {totalUnread > 0 && <span className="rounded-full bg-jungle-green-100 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-jungle-green-700">{totalUnread}</span>}
+            {totalUnread > 0 && <span className="rounded-full bg-navy-100 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-navy-700">{totalUnread}</span>}
           </div>
-          <Button size="sm" className="h-8 gap-1.5 px-3" onClick={() => { setNewMsgOpts(null); setShowNew(true) }}>
+          <Button size="sm" className="h-8 gap-1.5 bg-navy-600 px-3 hover:bg-navy-700" onClick={() => { setNewMsgOpts(null); setShowNew(true) }}>
             <Plus size={14} strokeWidth={2} /> Nuevo
           </Button>
         </div>
@@ -966,7 +1267,7 @@ export default function InboxPage() {
             {ROLE_FILTERS.map(({ key, label }) => (
               <button key={key || 'all'} onClick={() => pickRole(key)}
                 className={cn('flex-1 rounded-md px-2 py-1 text-[12px] font-medium transition-colors',
-                  roleFilter === key ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground')}>
+                  roleFilter === key ? 'bg-navy-600 text-white shadow-sm' : 'text-muted-foreground hover:text-foreground')}>
                 {label}
               </button>
             ))}
@@ -985,8 +1286,9 @@ export default function InboxPage() {
               { value: '', label: channelFilter ? `Todas las vías de ${CHANNEL_LABEL[channelFilter]}` : 'Todas las vías', icon: <PhoneCall size={14} className="shrink-0 text-muted-foreground" /> },
               ...accountOptions.map(a => ({
                 value: a.id,
-                label: `${a.name} · ${a.phone_number ?? a.instance_name ?? '—'}`,
-                icon: <span className={cn('h-2 w-2 shrink-0 rounded-full', a.channel === 'sms' ? 'bg-violet-500' : 'bg-green-500')} />,
+                // Canal por logo (círculo WhatsApp / cuadrado SMS) Y por nombre escrito.
+                label: `${a.name} (${CHANNEL_LABEL[a.channel] ?? a.channel}) · ${a.phone_number ?? a.instance_name ?? '—'}`,
+                icon: <ChannelLogo channel={a.channel} size={16} decorative />,
               })),
             ]}
           />
@@ -1007,7 +1309,7 @@ export default function InboxPage() {
           {STATUS_FILTERS.map(({ key, label }) => (
             <button key={key} onClick={() => setStatusFilter(key)}
               className={cn('relative -mb-px border-b-2 pb-2.5 pt-0.5 text-[13px] font-medium transition-colors',
-                statusFilter === key ? 'border-jungle-green-600 text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground')}>
+                statusFilter === key ? 'border-navy-600 text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground')}>
               {label}
             </button>
           ))}
@@ -1028,14 +1330,14 @@ export default function InboxPage() {
                 <button key={key} onClick={() => pickChannel(key)}
                   className={cn('flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors',
                     channelFilter === key ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground')}>
-                  {Icon && <Icon size={12} strokeWidth={1.75} />}{label}
+                  {Icon && <Icon size={14} decorative />}{label}
                 </button>
               ))}
             </div>
             <button onClick={() => setUnreadOnly(u => !u)}
               className={cn('flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors',
-                unreadOnly ? 'border-jungle-green-500 bg-jungle-green-50 text-jungle-green-700' : 'border-border text-muted-foreground hover:bg-muted')}>
-              <span className={cn('h-1.5 w-1.5 rounded-full', unreadOnly ? 'bg-jungle-green-500' : 'bg-muted-foreground/50')} /> No leídos
+                unreadOnly ? 'border-navy-500 bg-navy-50 text-navy-700' : 'border-border text-muted-foreground hover:bg-muted')}>
+              <span className={cn('h-1.5 w-1.5 rounded-full', unreadOnly ? 'bg-navy-500' : 'bg-muted-foreground/50')} /> No leídos
             </button>
           </div>
         </div>
@@ -1055,35 +1357,44 @@ export default function InboxPage() {
             return (
               <button key={conv.id} onClick={() => openConversation(conv)}
                 className={cn('flex w-full items-start gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors',
-                  active ? 'bg-jungle-green-50 ring-1 ring-jungle-green-200' : 'hover:bg-muted/60')}>
+                  active ? 'bg-navy-50 ring-1 ring-navy-200' : 'hover:bg-muted/60')}>
                 <div className="relative shrink-0">
                   <Avatar name={conv.contact_name} phone={conv.contact_phone} channel={conv.channel} />
-                  <span className={`absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full border-2 border-card ${CHANNEL_DOT[conv.channel]}`}>
-                    {conv.channel === 'whatsapp' ? <MessageCircle size={7} className="text-white" /> : <Smartphone size={7} className="text-white" />}
-                  </span>
+                  {/* Logo del canal: círculo = WhatsApp, cuadrado = SMS */}
+                  <ChannelAvatarBadge channel={conv.channel} size={16}
+                    className={active ? 'bg-navy-50' : undefined} />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex min-w-0 items-center gap-1.5">
-                      {unread && <span className="h-2 w-2 shrink-0 rounded-full bg-jungle-green-500" />}
-                      <span className={cn('truncate text-sm text-foreground', unread ? 'font-semibold' : 'font-medium')}>{conv.contact_name ?? conv.contact_phone}</span>
+                      {unread && <span className="h-2 w-2 shrink-0 rounded-full bg-navy-500" />}
+                      <span className={cn('truncate text-sm text-foreground', unread ? 'font-semibold' : 'font-medium')}>{conv.contact_name ?? formatPhone(conv.contact_phone)}</span>
                     </span>
-                    <span className={cn('shrink-0 text-[11px] tabular-nums', unread ? 'font-medium text-jungle-green-700' : 'text-muted-foreground')}>{timeLabel(conv.last_message_at)}</span>
+                    <span className={cn('shrink-0 text-[11px] tabular-nums', unread ? 'font-medium text-navy-700' : 'text-muted-foreground')}>{timeLabel(conv.last_message_at)}</span>
                   </div>
                   <div className="mt-0.5 flex items-center justify-between gap-2">
                     <p className={cn('flex min-w-0 items-center gap-1 truncate text-xs', unread ? 'text-foreground' : 'text-muted-foreground')}>
                       {conv.last_direction === 'outbound' && (
-                        <span className={conv.last_status === 'read' ? 'text-[#53bdeb]' : 'text-muted-foreground'}>
+                        <span className={conv.last_status === 'read' ? 'text-sky-500' : 'text-muted-foreground'}>
                           <MessageStatus status={conv.last_status ?? 'sent'} />
                         </span>
                       )}
-                      <span className="truncate">{conv.last_body ?? '📎 Archivo'}</span>
+                      <LastMessagePreview body={conv.last_body} mediaType={conv.last_media_type} caption={conv.last_media_caption} />
                     </p>
-                    {unread && <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-jungle-green-600 px-1 text-[11px] font-semibold text-white">{conv.unread_count}</span>}
+                    {unread && <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-navy-600 px-1 text-[11px] font-semibold text-white">{conv.unread_count}</span>}
                   </div>
                   <div className="mt-1.5 flex items-center gap-1.5">
-                    <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', conv.channel === 'sms' ? 'bg-violet-500' : 'bg-green-500')} />
-                    <span className="truncate text-[11px] text-muted-foreground">{conv.account_name ?? CHANNEL_LABEL[conv.channel]}</span>
+                    {/* El canal va ESCRITO (no solo por color) + el número que atiende */}
+                    <span className="truncate text-[11px] text-muted-foreground">
+                      {CHANNEL_LABEL[conv.channel] ?? conv.channel}{conv.account_name ? ` · ${conv.account_name}` : ''}
+                    </span>
+                    {!conv.is_group && (conv.assigned_member_id
+                      ? (conv.assigned_member_id !== myMemberId && (
+                          <span title={`A cargo de ${conv.assigned_member_name ?? 'un asesor'}`}
+                            className="inline-flex max-w-[110px] shrink-0 items-center gap-0.5 truncate rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                            <User size={10} className="shrink-0" />{conv.assigned_member_name ?? 'Asesor'}
+                          </span>))
+                      : <span className="shrink-0 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200">Sin asignar</span>)}
                     {conv.status === 'closed' && <span className="ml-auto shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">Cerrada</span>}
                   </div>
                 </div>
@@ -1094,12 +1405,13 @@ export default function InboxPage() {
       </div>
 
       {/* ── Panel central: chat ── */}
-      <div className="flex min-w-0 flex-1 flex-col bg-muted/40"
-        style={{ backgroundImage: 'radial-gradient(circle, hsl(var(--border)) 1px, transparent 1px)', backgroundSize: '20px 20px' }}>
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl bg-navy-50 shadow-sm ring-1 ring-slate-200/60"
+        style={{ backgroundImage: 'radial-gradient(circle, rgba(27,36,174,.12) 1px, transparent 1px)', backgroundSize: '20px 20px' }}>
         {!selected ? (
           <div className="flex flex-1 items-center justify-center p-6">
             <div className="rounded-2xl border bg-card p-12 text-center shadow-sm">
-              <span className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-jungle-green-50 text-jungle-green-700"><MessageCircle size={30} strokeWidth={1.75} /></span>
+              <span className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-navy-50 text-navy-700"><MessageCircle size={30} strokeWidth={1.75} /></span>
+              {aviso && <p role="status" className="mb-4 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 ring-1 ring-amber-200">{aviso}</p>}
               <p className="text-lg font-semibold text-foreground">Selecciona un chat</p>
               <p className="mb-6 mt-2 text-sm text-muted-foreground">o inicia una nueva conversación</p>
               <Button onClick={() => { setNewMsgOpts(null); setShowNew(true) }}><Plus size={14} strokeWidth={1.75} /> Nuevo mensaje</Button>
@@ -1108,111 +1420,271 @@ export default function InboxPage() {
         ) : (
           <>
             {/* Header del chat */}
-            <div className="flex shrink-0 items-center justify-between border-b bg-card px-5 py-3 shadow-sm">
-              <div className="flex min-w-0 items-center gap-3">
-                <Avatar name={selected.contact_name} phone={selected.contact_phone} channel={selected.channel} size="sm" />
-                <div className="min-w-0">
-                  <p className="flex items-center gap-2 truncate text-sm font-semibold text-foreground">
-                    {selected.contact_name ?? (selected.is_group ? 'Grupo' : selected.contact_phone)}
-                    {selected.status && (
-                      <span className={cn('shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium',
-                        selected.status === 'closed' ? 'bg-muted text-muted-foreground'
-                        : selected.status === 'pending' ? 'bg-amber-100 text-amber-700'
-                        : 'bg-jungle-green-100 text-jungle-green-700')}>
-                        {selected.status === 'closed' ? 'Cerrada' : selected.status === 'pending' ? 'En espera' : 'Abierta'}
-                      </span>
-                    )}
+            {/* Cabecera (prototipo 3B): solo el CLIENTE. El número propio desde el
+                que respondes se muestra junto a la caja de respuesta ("Desde"). */}
+            <div className="flex shrink-0 items-center gap-3 border-b bg-card px-4 py-3">
+              <div className="relative shrink-0">
+                <Avatar name={selected.contact_name} phone={selected.contact_phone} channel={selected.channel} />
+                <ChannelAvatarBadge channel={selected.channel} size={15} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex min-w-0 items-center gap-2">
+                  <p className="truncate text-[15px] font-semibold text-foreground" title={selected.contact_name ?? undefined}>
+                    {selected.contact_name ?? (selected.is_group ? 'Grupo' : formatPhone(selected.contact_phone))}
                   </p>
-                  <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                    <span className="font-mono">{selected.is_group ? '👥 Grupo' : selected.contact_phone}</span>
-                    {selected.account_name && (
-                      <span className="flex items-center gap-1" title="Número desde el que salen tus respuestas en esta conversación">
-                        <PhoneCall size={10} /> vía {selected.account_name}
-                        {selected.account_phone && <span className="font-mono">· {selected.account_phone}</span>}
+                  {selected.status && (() => {
+                    const st = selected.status === 'closed'
+                      ? { txt: 'Cerrada', dot: 'bg-slate-400', cls: 'text-slate-500', tip: 'Conversación cerrada. Se reabre sola si el cliente vuelve a escribir.' }
+                      : selected.status === 'pending'
+                      ? { txt: 'En espera', dot: 'bg-amber-500', cls: 'text-amber-700', tip: 'Conversación en espera.' }
+                      : { txt: 'Abierta', dot: 'bg-emerald-500', cls: 'text-emerald-700', tip: 'Conversación en curso. Ciérrala cuando termines de atenderla.' }
+                    return (
+                      <span title={st.tip} className={cn('inline-flex shrink-0 items-center gap-1 text-[11px] font-semibold', st.cls)}>
+                        <span className={cn('h-1.5 w-1.5 rounded-full', st.dot)} />{st.txt}
                       </span>
-                    )}
-                    {selected.channel === 'whatsapp' && <PresenceLabel presence={presence} />}
-                  </div>
+                    )
+                  })()}
+                  {selected.channel === 'whatsapp' && <span className="hidden shrink-0 text-[11px] text-muted-foreground lg:inline"><PresenceLabel presence={presence} /></span>}
+                </div>
+                <div className="mt-0.5 text-xs text-muted-foreground">
+                  {selected.is_group ? <GrupoLabel /> : <PhoneLabel phone={selected.contact_phone} className="text-foreground/80" />}
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {statusActionError && <span className="text-xs text-red-600">{statusActionError}</span>}
-                <Button variant="outline" size="sm" onClick={openAiSummary}><Bot size={12} strokeWidth={1.75} /> Resumen IA</Button>
+                <button type="button" onClick={openAiSummary} title="Resumen IA" aria-label="Resumen IA"
+                  className="flex h-9 w-9 items-center justify-center rounded-xl bg-navy-50 text-navy-600 transition-colors hover:bg-navy-100">
+                  <Sparkles size={17} strokeWidth={1.75} />
+                </button>
                 {selected.status === 'closed'
-                  ? <Button variant="outline" size="sm" onClick={() => setConvStatus('open')}><RotateCcw size={12} strokeWidth={1.75} /> Reabrir</Button>
-                  : <Button variant="outline" size="sm" onClick={() => setConvStatus('closed')}><X size={12} strokeWidth={1.75} /> Cerrar</Button>}
+                  ? <button type="button" onClick={() => setConvStatus('open')}
+                      className="flex h-9 items-center gap-1.5 rounded-xl border bg-card px-3 text-[13px] font-medium text-slate-700 transition-colors hover:bg-muted">
+                      <RotateCcw size={14} strokeWidth={1.75} /> Reabrir
+                    </button>
+                  : <button type="button" onClick={() => setConvStatus('closed')}
+                      className="flex h-9 items-center rounded-xl border bg-card px-3 text-[13px] font-medium text-slate-700 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600">
+                      Cerrar chat
+                    </button>}
               </div>
             </div>
 
+            {/* Asesor a cargo del chat: franja propia bajo la cabecera (no le quita
+                espacio al nombre del cliente). */}
+            {!selected.is_group && (() => {
+              const libre   = !selected.assigned_member_id
+              const esMio   = !!myMemberId && selected.assigned_member_id === myMemberId
+              return (
+                <div className={cn('flex shrink-0 items-center gap-2 border-b px-4 py-1.5',
+                  libre ? 'bg-amber-50/80' : 'bg-card')}>
+                  {libre
+                    ? <User size={14} className="shrink-0 text-amber-700" />
+                    : <AvatarPersona nombre={esMio ? (me?.name ?? selected.assigned_member_name) : selected.assigned_member_name} mio={esMio} size="sm" />}
+                  <p className="min-w-0 flex-1 truncate text-[12.5px]">
+                    {libre ? (
+                      <><span className="font-semibold text-amber-800">Sin asignar</span>
+                        <span className="text-amber-800/80">{myMemberId
+                          ? ' · Nadie lo atiende todavía. Tómalo, o quedará a tu cargo al responder.'
+                          : ' · Ningún asesor lo atiende todavía.'}</span></>
+                    ) : esMio ? (
+                      <><span className="font-semibold text-foreground">Tú</span>
+                        <span className="text-muted-foreground"> atiendes este chat</span></>
+                    ) : (
+                      <><span className="font-semibold text-foreground">{selected.assigned_member_name ?? 'Un asesor'}</span>
+                        <span className="text-muted-foreground"> atiende este chat{myMemberId ? ' · Igual puedes escribir.' : '.'}</span></>
+                    )}
+                  </p>
+                  {myMemberId && !esMio && (
+                    <button type="button" onClick={tomarChat} disabled={assignBusy}
+                      title={libre ? 'Marcar que tú atiendes este chat' : `Pasará a tu cargo (ahora lo tiene ${selected.assigned_member_name ?? 'otro asesor'})`}
+                      className={cn('flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors disabled:opacity-60',
+                        libre ? 'bg-navy-600 text-white hover:bg-navy-700' : 'border bg-card text-slate-700 hover:bg-muted')}>
+                      {assignBusy ? <Loader2 size={13} className="animate-spin" /> : <UserCheck size={13} strokeWidth={1.9} />} Tomar
+                    </button>
+                  )}
+                </div>
+              )
+            })()}
+
             {/* Mensajes */}
-            <div className="flex-1 space-y-1 overflow-y-auto px-4 py-4">
+            <div ref={messagesBoxRef} onScroll={onMessagesScroll} className="flex-1 space-y-1 overflow-y-auto px-4 py-4">
+              {/* Arriba: cargando anteriores / inicio de la conversación */}
+              {loadingOlder && (
+                <div className="flex justify-center py-2" role="status" aria-live="polite">
+                  <span className="inline-flex items-center gap-2 rounded-full bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm">
+                    <Loader2 size={13} className="animate-spin" /> Cargando mensajes anteriores…
+                  </span>
+                </div>
+              )}
+              {!hasMore && !loadingOlder && messages.length > 0 && (
+                <div className="flex justify-center py-2">
+                  <span className="rounded-full bg-card/80 px-3 py-1 text-[11px] text-muted-foreground">Inicio de la conversación</span>
+                </div>
+              )}
               {messages.length === 0 && <div className="py-8 text-center text-sm text-muted-foreground">Aún no hay mensajes, escribe el primero 👇</div>}
-              {messages.map((msg, i) => {
+              {(() => {
+                // Nombres y avatares solo si en el chat escribió alguien más que
+                // yo (otro asesor, el administrador, la IA…). Si todo lo enviado es
+                // mío, el chat se ve limpio, como WhatsApp.
+                const conRemitentes = messages.some(m => remitenteMensaje(m) && !esMensajeMio(m, myMemberId))
+                const mismoDia = (a, b) => new Date(a.created_at).toDateString() === new Date(b.created_at).toDateString()
+                return messages.map((msg, i) => {
                 const isOut    = msg.direction === 'outbound'
-                const showDate = i === 0 || new Date(msg.created_at).toDateString() !== new Date(messages[i-1].created_at).toDateString()
+                const showDate = i === 0 || !mismoDia(msg, messages[i-1])
+                // Bloque = mensajes salientes seguidos del mismo remitente: el nombre
+                // va arriba del primero y el avatar al lado del último.
+                const remit     = conRemitentes && isOut ? remitenteMensaje(msg) : null
+                const prev      = messages[i-1], next = messages[i+1]
+                const remitPrev = remit && !showDate && prev ? remitenteMensaje(prev) : null
+                const remitNext = remit && next && mismoDia(msg, next) ? remitenteMensaje(next) : null
+                const inicioBloque = !!remit && remit.clave !== remitPrev?.clave
+                const finBloque    = !!remit && remit.clave !== remitNext?.clave
+                const mio          = esMensajeMio(msg, myMemberId)
+                const conAvatar    = conRemitentes && isOut
                 return (
                   <div key={msg.id}>
                     {showDate && (
                       <div className="my-3 flex justify-center">
                         <span className="rounded-full border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm">
-                          {new Date(msg.created_at).toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' })}
+                          {etiquetaDia(msg.created_at)}
                         </span>
                       </div>
                     )}
-                    <div className={`mb-0.5 flex ${isOut ? 'justify-end' : 'justify-start'}`}>
-                      <div className={`max-w-xs rounded-2xl px-3.5 py-2 shadow-sm lg:max-w-sm xl:max-w-md ${isOut ? 'rounded-br-sm bg-jungle-green-600 text-white' : 'rounded-bl-sm border bg-card text-foreground'}`}>
+                    {inicioBloque && <RemitenteNombre r={remit} mio={mio} />}
+                    <div className={cn('mb-0.5 flex', isOut ? 'items-end justify-end gap-2' : 'justify-start',
+                      !inicioBloque && isOut && prev && prev.direction !== 'outbound' && 'mt-3')}>
+                      {/* Sticker: sin burbuja (como WhatsApp); la hora va en una pastilla pequeña. */}
+                      {(() => { const esSticker = msg.media_type === 'sticker' && msg.media_url && !msg.body; return (
+                      <div className={esSticker
+                        ? 'flex flex-col items-end'
+                        : cn('max-w-xs rounded-2xl px-3.5 py-2 lg:max-w-sm xl:max-w-md',
+                            isOut
+                              ? cn('rounded-br-md text-white shadow-[0_1px_2px_rgba(27,36,174,0.18)]', remit?.tipo === 'assistant' ? 'bg-navy-500' : 'bg-navy-600')
+                              : 'rounded-bl-md border bg-card text-foreground shadow-[0_1px_1px_rgba(15,23,42,0.04)]')}>
                         <MediaContent msg={msg} isOut={isOut} />
                         {msg.body && <p className="break-words text-sm leading-relaxed">{msg.body}</p>}
-                        <div className={`mt-0.5 flex items-center justify-end gap-1 ${isOut ? 'text-jungle-green-100' : 'text-muted-foreground'}`}>
+                        <div className={esSticker
+                          ? `-mt-1 flex items-center gap-1 rounded-full bg-white/90 px-2 py-0.5 shadow-sm ${isOut ? 'text-navy-600' : 'text-muted-foreground'}`
+                          : `mt-0.5 flex items-center justify-end gap-1 ${isOut ? 'text-navy-100' : 'text-muted-foreground'}`}>
                           <span className="text-xs">{new Date(msg.created_at).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' })}</span>
-                          {isOut && <MessageStatus status={msg.status} />}
+                          {isOut && <MessageStatus status={msg.status} error={msg.error_message} readColor="#67e8f9" strokeWidth={1.9} dimUnread />}
                         </div>
                       </div>
+                      ) })()}
+                      {/* Columna de avatares: el del remitente al final de su bloque. */}
+                      {conAvatar && (
+                        <div className="w-[30px] shrink-0">
+                          {finBloque && <AvatarRemitente r={remit} mio={mio} />}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )
-              })}
+              })
+              })()}
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Input */}
-            <div className="shrink-0 border-t bg-card px-4 py-3">
-              {attachPreview && (
-                <div className="mb-2 flex items-center gap-2 rounded-xl border border-jungle-green-100 bg-jungle-green-50 px-3 py-2">
-                  {attachPreview.type === 'image'
-                    ? <img src={attachPreview.localUrl} alt="" className="h-10 w-10 rounded-lg object-cover" />
-                    : attachPreview.type === 'audio'
-                    ? <Mic size={18} strokeWidth={1.75} className="shrink-0 text-jungle-green-600" />
-                    : <FileText size={18} strokeWidth={1.75} className="shrink-0 text-jungle-green-600" />}
-                  <p className="flex-1 truncate text-xs text-foreground">{attachPreview.filename}</p>
-                  <button type="button" onClick={clearAttach} className="shrink-0 text-muted-foreground hover:text-red-500"><X size={14} strokeWidth={1.75} /></button>
-                </div>
-              )}
-              <form onSubmit={sendReply} className="flex items-end gap-2">
-                {selected.channel === 'whatsapp' && (
-                  <>
-                    <input ref={fileInputRef} type="file" accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.txt" className="hidden" onChange={handleFileSelect} />
-                    <button type="button" onClick={() => fileInputRef.current?.click()} disabled={sending || uploading} title="Adjuntar"
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border text-muted-foreground transition-colors hover:border-jungle-green-300 hover:bg-jungle-green-50 hover:text-jungle-green-700">
-                      <Paperclip size={16} strokeWidth={1.75} />
-                    </button>
-                  </>
+            {/* Input: una sola "tarjeta" de redacción (Desde + texto + barra de acciones).
+                Al enfocarla se marca todo el bloque (borde + halo navy) para que se
+                note dónde se escribe. */}
+            <div className="shrink-0 border-t bg-card px-4 pb-4 pt-3">
+              <form onSubmit={sendReply}
+                className={cn('overflow-hidden rounded-2xl border shadow-sm transition-[border-color,box-shadow]',
+                  senderStatus?.online === false
+                    ? 'border-slate-200 bg-slate-100'
+                    : 'border-slate-200 bg-card focus-within:border-navy-400 focus-within:ring-4 focus-within:ring-navy-100')}>
+                {/* Desde: número propio por el que sale la respuesta (como el De: de un correo) */}
+                {selected.account_name && (() => {
+                  const offline = senderStatus?.online === false
+                  return (
+                    <div role={offline ? 'alert' : undefined}
+                      className={cn('flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b px-3.5 py-2 text-xs',
+                        offline ? 'border-red-200 bg-red-50 text-red-700' : 'border-slate-100 bg-slate-50/80 text-muted-foreground')}
+                      title={offline ? undefined : 'Tus respuestas en este chat salen desde este número'}>
+                      {offline
+                        ? <AlertTriangle size={14} strokeWidth={2} className="shrink-0" />
+                        : <span className="font-medium">Desde</span>}
+                      <span className={cn('inline-flex min-w-0 items-center gap-1.5', offline ? 'text-red-800' : 'text-foreground')}>
+                        <ChannelLogo channel={selected.channel} size={14} decorative />
+                        <span className="truncate font-semibold">{selected.account_name}</span>
+                        {selected.account_phone && <span className={cn('shrink-0 tabular-nums', offline ? 'text-red-700' : 'text-slate-600')}>{formatPhone(selected.account_phone)}</span>}
+                      </span>
+                      <span className={offline ? 'text-red-300' : 'text-slate-300'}>·</span>
+                      {offline ? (
+                        <>
+                          <span className="font-semibold">{senderStatus?.message ?? 'El teléfono no está conectado'}</span>
+                          <a href={selected.channel === 'sms' ? '/dashboard/sms-accounts' : '/dashboard/whatsapp-accounts'}
+                            className="ml-auto shrink-0 font-semibold text-red-700 underline underline-offset-2 hover:text-red-800">
+                            Reconectar →
+                          </a>
+                        </>
+                      ) : (
+                        <span>por {CHANNEL_LABEL[selected.channel] ?? selected.channel}</span>
+                      )}
+                    </div>
+                  )
+                })()}
+
+                {attachPreview && (
+                  <div className="mx-3 mt-3 flex items-center gap-2 rounded-xl border border-navy-100 bg-navy-50 px-3 py-2">
+                    {attachPreview.type === 'image'
+                      ? <img src={attachPreview.localUrl} alt="" className="h-10 w-10 rounded-lg object-cover" />
+                      : attachPreview.type === 'audio'
+                      ? <Mic size={18} strokeWidth={1.75} className="shrink-0 text-navy-600" />
+                      : <FileText size={18} strokeWidth={1.75} className="shrink-0 text-navy-600" />}
+                    <p className="flex-1 truncate text-xs text-foreground">{attachPreview.filename}</p>
+                    <button type="button" onClick={clearAttach} aria-label="Quitar adjunto" className="shrink-0 text-muted-foreground hover:text-red-500"><X size={14} strokeWidth={1.75} /></button>
+                  </div>
                 )}
+
                 <textarea ref={inputRef} value={replyText} onChange={e => setReplyText(e.target.value)}
                   onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendReply(e) } }}
-                  placeholder={attachPreview ? 'Pie de foto o descripción (opcional)...' : `Responder por ${CHANNEL_LABEL[selected.channel]}...`}
-                  rows={1} disabled={sending || uploading}
-                  className="flex-1 resize-none rounded-xl border-transparent bg-muted/60 px-4 py-2.5 text-sm text-foreground shadow-none transition-colors focus:border-ring focus:bg-background focus:outline-none"
-                  style={{ maxHeight: '120px', overflowY: 'auto' }} />
-                <button type="submit" disabled={sending || uploading || (!replyText.trim() && !attachPreview)}
-                  className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors',
-                    (replyText.trim() || attachPreview) && !sending && !uploading ? 'bg-jungle-green-600 text-white hover:bg-jungle-green-700' : 'bg-muted text-muted-foreground')}>
-                  {(sending || uploading) ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} strokeWidth={1.75} />}
-                </button>
+                  placeholder={attachPreview ? 'Pie de foto o descripción (opcional)...' : `Escribe tu mensaje por ${CHANNEL_LABEL[selected.channel]}…`}
+                  aria-label="Mensaje"
+                  rows={2} disabled={sending || uploading || senderStatus?.online === false}
+                  className="block w-full resize-none border-0 bg-transparent px-3.5 pb-1 pt-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:text-slate-400 disabled:placeholder:text-slate-400"
+                  style={{ maxHeight: '140px', overflowY: 'auto' }} />
+
+                {/* Error del último envío (en línea, sin ventana emergente). El de
+                    "teléfono desconectado" ya se muestra en la línea Desde. */}
+                {sendError && senderStatus?.online !== false && (
+                  <p role="alert" className="mx-3.5 mb-1 flex items-center gap-1.5 text-xs font-medium text-red-600">
+                    <XCircle size={13} className="shrink-0" /> No se pudo enviar: {sendError}
+                  </p>
+                )}
+
+                {/* Barra de acciones */}
+                <div className="flex items-center gap-2 px-2 pb-2">
+                  {selected.channel === 'whatsapp' && (
+                    <>
+                      <input ref={fileInputRef} type="file" accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.txt" className="hidden" onChange={handleFileSelect} />
+                      <button type="button" onClick={() => fileInputRef.current?.click()} disabled={sending || uploading || senderStatus?.online === false}
+                        title="Adjuntar archivo" aria-label="Adjuntar archivo"
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-navy-50 hover:text-navy-700">
+                        <Paperclip size={17} strokeWidth={1.75} />
+                      </button>
+                    </>
+                  )}
+                  {senderStatus?.online === false ? (
+                    <p className="flex min-w-0 flex-1 items-center gap-1.5 truncate px-1 text-[11px] font-medium text-slate-500">
+                      <Lock size={12} strokeWidth={2} className="shrink-0" /> Envío bloqueado
+                    </p>
+                  ) : (
+                  <p className="hidden min-w-0 flex-1 truncate px-1 text-[11px] text-muted-foreground sm:block">
+                    <kbd className="rounded border bg-muted/60 px-1 font-sans text-[10px]">Enter</kbd> enviar ·{' '}
+                    <kbd className="rounded border bg-muted/60 px-1 font-sans text-[10px]">Shift</kbd>+<kbd className="rounded border bg-muted/60 px-1 font-sans text-[10px]">Enter</kbd> nueva línea
+                  </p>
+                  )}
+                  <button type="submit" disabled={sending || uploading || senderStatus?.online === false || (!replyText.trim() && !attachPreview)}
+                    className={cn('ml-auto flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-[13px] font-semibold transition-colors',
+                      (replyText.trim() || attachPreview) && !sending && !uploading && senderStatus?.online !== false
+                        ? 'bg-navy-600 text-white shadow-sm hover:bg-navy-700'
+                        : 'bg-slate-100 text-slate-400')}>
+                    {(sending || uploading) ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} strokeWidth={1.75} />}
+                    Enviar
+                  </button>
+                </div>
               </form>
-              <p className="mt-1 text-center text-xs text-muted-foreground">
-                Enter para enviar · Shift+Enter nueva línea{selected.channel === 'whatsapp' && ' · 📎 para adjuntar'}
-              </p>
             </div>
           </>
         )}
@@ -1224,7 +1696,6 @@ export default function InboxPage() {
           <ContactPanel
             conversation={selected}
             messages={messages}
-            onNewMessage={(channel, phone) => { setNewMsgOpts({ channel, phone }); setShowNew(true) }}
           />
         </div>
       )}
@@ -1249,6 +1720,91 @@ export default function InboxPage() {
           onClose={() => { setShowNew(false); setNewMsgOpts(null) }}
           onSent={async (conv) => { setShowNew(false); setNewMsgOpts(null); await loadConversations(); if (conv) openConversation(conv) }}
         />
+      )}
+    </div>
+  )
+}
+
+// Etiqueta "Grupo" con ícono (en vez del emoji).
+function GrupoLabel() {
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-inset ring-slate-200">
+      <Users size={11} strokeWidth={2} /> Grupo
+    </span>
+  )
+}
+
+// ── Quién envió cada mensaje ───────────────────────────────────────────────
+// Nombre arriba del bloque (nombre + rol en gris) y avatar al lado del último
+// mensaje del bloque. Solo se muestra si en el chat escribió alguien más que yo.
+const REMITENTE_AVATAR = {
+  admin:     { icono: null,       cls: 'bg-violet-100 text-violet-700' },
+  api:       { icono: Plug,       cls: 'bg-teal-100 text-teal-700' },
+  device:    { icono: Smartphone, cls: 'bg-slate-200 text-slate-600' },
+  assistant: { icono: Sparkles,   cls: 'bg-indigo-100 text-indigo-600' },
+  campaign:  { icono: Megaphone,  cls: 'bg-amber-100 text-amber-700' },
+}
+// Colores para los asesores: cada nombre tiene siempre el mismo.
+const ASESOR_COLORES = [
+  'bg-emerald-100 text-emerald-700', 'bg-sky-100 text-sky-700', 'bg-rose-100 text-rose-700',
+  'bg-orange-100 text-orange-700', 'bg-cyan-100 text-cyan-700', 'bg-fuchsia-100 text-fuchsia-700',
+]
+function colorAsesor(nombre) {
+  let h = 0
+  for (const ch of String(nombre)) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+  return ASESOR_COLORES[h % ASESOR_COLORES.length]
+}
+function inicialesDe(nombre) {
+  const p = String(nombre ?? '').trim().split(/\s+/).filter(Boolean)
+  return ((p[0]?.[0] ?? '?') + (p.length > 1 ? p[p.length - 1][0] : '')).toUpperCase()
+}
+
+// "Hoy", "Ayer" o "lunes, 1 de diciembre".
+function etiquetaDia(fecha) {
+  const d = new Date(fecha), hoy = new Date()
+  const ayer = new Date(hoy); ayer.setDate(hoy.getDate() - 1)
+  if (d.toDateString() === hoy.toDateString())  return 'Hoy'
+  if (d.toDateString() === ayer.toDateString()) return 'Ayer'
+  return d.toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' })
+}
+
+// Avatar redondo de una persona (iniciales). El mío, en azul sólido.
+function AvatarPersona({ nombre, mio, cls, size = 'md' }) {
+  return (
+    <span title={nombre ?? undefined}
+      className={cn('flex shrink-0 items-center justify-center rounded-full font-bold ring-2 ring-white',
+        size === 'sm' ? 'h-5 w-5 text-[8.5px]' : 'h-[30px] w-[30px] text-[11px]',
+        mio ? 'bg-navy-600 text-white' : (cls ?? colorAsesor(nombre)))}>
+      {inicialesDe(nombre)}
+    </span>
+  )
+}
+
+function AvatarRemitente({ r, mio }) {
+  if (!r) return null
+  if (r.tipo === 'member' || r.tipo === 'admin') {
+    return <AvatarPersona nombre={r.nombre} mio={mio} cls={r.tipo === 'admin' ? REMITENTE_AVATAR.admin.cls : undefined} />
+  }
+  const est = REMITENTE_AVATAR[r.tipo]
+  const Icono = est?.icono
+  return (
+    <span title={r.nombre} className={cn('flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full ring-2 ring-white', est?.cls)}>
+      {Icono ? <Icono size={14} strokeWidth={2} /> : inicialesDe(r.nombre)}
+    </span>
+  )
+}
+
+function RemitenteNombre({ r, mio }) {
+  if (!r) return null
+  return (
+    <div className="mb-1 mt-4 flex items-baseline justify-end gap-1.5 pr-[38px] text-[11.5px]">
+      {mio ? (
+        <span className="font-semibold text-navy-600">Tú</span>
+      ) : (
+        <>
+          <span className="truncate font-semibold text-slate-700">{r.nombre}</span>
+          {r.rol && <span className="shrink-0 text-slate-500">{r.rol}</span>}
+        </>
       )}
     </div>
   )

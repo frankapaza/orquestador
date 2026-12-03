@@ -8,6 +8,7 @@ import {
   Send, ArrowLeft, Mail, Smartphone, MessageCircle, AlertTriangle, XCircle,
   Eye, Link2, Loader2, CheckCircle, Plus, Star, Trash2, X, Inbox, Circle,
   ArrowDownLeft, ArrowUpRight, Phone, PhoneCall, Copy, Check, AtSign, Calendar, Users, ChevronDown, FileText,
+  Pencil, MessageSquare, Paperclip,
 } from '../../../../components/ui/icons'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -16,6 +17,7 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { CountryPhoneInput, DEFAULT_COUNTRY, resolveCountry, Flag } from '@/components/ui/phone-input'
 import { SelectMenu } from '@/components/ui/select-menu'
 import { cn } from '@/lib/utils'
+import { remitenteMensaje } from '@/lib/remitente'
 
 const inputCls =
   'h-[52px] rounded-xl border-transparent bg-muted/60 text-base shadow-none transition-colors focus-visible:border-ring focus-visible:bg-background focus-visible:ring-0'
@@ -603,6 +605,7 @@ const STATUS_LABEL = {
   read:      { text: 'Leído',     cls: 'bg-jungle-green-100 text-jungle-green-700' },
   received:  { text: 'Recibido',  cls: 'bg-jungle-green-50 text-jungle-green-700' },
   failed:    { text: 'Falló',     cls: 'bg-red-50 text-red-700' },
+  invalid:   { text: 'Sin WhatsApp', cls: 'bg-red-50 text-red-700' },
   queued:    { text: 'En cola',   cls: 'bg-muted text-muted-foreground' },
   pending:   { text: 'En cola',   cls: 'bg-muted text-muted-foreground' },
 }
@@ -705,19 +708,27 @@ function describeEvent(event, contactName) {
     case 'msg_received':
       return {
         icon: <ArrowDownLeft size={13} />, color: 'text-jungle-green-600', label: `${chName} recibido`,
-        who: `De ${contactName}`, number: event.from_number,
+        who: `De ${contactName}`, number: event.match_phone ?? event.from_number,
         account: event.account_phone ? { dir: 'Recibido en', name: event.account_name, phone: event.account_phone } : null,
         origin: 'Conversación directa',
       }
-    default: // msg_sent
+    default: { // msg_sent (o un envío de campaña que no salió)
+      const noSalio = event.status === 'failed' || event.status === 'invalid'
       return {
-        icon: <ArrowUpRight size={13} />, color: 'text-blue-600', label: `${chName} enviado`,
-        who: `Para ${contactName}`, number: event.to_number,
-        account: event.account_phone ? { dir: 'Enviado desde', name: event.account_name, phone: event.account_phone } : null,
+        icon: noSalio ? <XCircle size={13} /> : <ArrowUpRight size={13} />,
+        color: noSalio ? 'text-red-600' : 'text-blue-600',
+        label: noSalio ? `${chName} no enviado` : `${chName} enviado`,
+        // Con varios asesores por número: quién respondió.
+        who: (() => { const r = remitenteMensaje({ ...event, direction: 'outbound' }); return r ? `${r.texto} → ${contactName}` : `Para ${contactName}` })(),
+        number: event.match_phone ?? event.to_number,
+        account: event.account_phone ? { dir: noSalio ? 'Intentado desde' : 'Enviado desde', name: event.account_name, phone: event.account_phone } : null,
         origin: event.reference ? `Campaña «${event.reference}»` : 'Mensaje directo',
       }
+    }
   }
 }
+
+const MEDIA_LABEL = { image: 'Imagen', audio: 'Audio', video: 'Video', document: 'Documento', sticker: 'Sticker' }
 
 function TimelineItem({ event, last, contactName }) {
   const meta = describeEvent(event, contactName)
@@ -842,15 +853,115 @@ function TimelineItem({ event, last, contactName }) {
           </>
         )}
 
-        {/* Estado + origen */}
+        {/* Adjunto (WhatsApp) — imagen/audio/documento, con su texto si lo tiene */}
+        {event.media_type && event.channel !== 'email' && (
+          <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground">
+            <Paperclip size={12} /> {MEDIA_LABEL[event.media_type] ?? 'Archivo adjunto'}
+            {event.media_caption && <span className="text-foreground">· {event.media_caption}</span>}
+          </p>
+        )}
+
+        {/* Motivo de un envío de campaña que no salió */}
+        {event.error_message && (
+          <p className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-red-50 px-3 py-1.5 text-xs text-red-700">
+            <AlertTriangle size={12} className="mt-0.5 shrink-0" /> {event.error_message}
+          </p>
+        )}
+
+        {/* Estado + origen + ir al chat */}
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {st && <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${st.cls}`}>{st.text}</span>}
           {meta.origin && (
             <span className="rounded-full border px-2 py-0.5 text-[11px] font-medium text-muted-foreground">{meta.origin}</span>
           )}
+          {event.conversation_id && (
+            <Link href={`/dashboard/inbox?c=${event.conversation_id}`}
+              className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-jungle-green-700 transition-colors hover:bg-jungle-green-50">
+              <MessageSquare size={12} /> Abrir chat
+            </Link>
+          )}
         </div>
       </div>
     </div>
+  )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Editar identidad del contacto (documento, nombre, apellido). Teléfonos y correos
+// se editan en la columna izquierda de la ficha.
+function EditContactModal({ contact, onClose, onSaved }) {
+  const [form, setForm] = useState({
+    document:   contact.document ?? '',
+    first_name: contact.first_name ?? '',
+    last_name:  contact.last_name ?? '',
+  })
+  const [saving, setSaving] = useState(false)
+  const [error, setError]   = useState(null)
+  const field = k => ({ value: form[k], onChange: e => setForm(f => ({ ...f, [k]: e.target.value })) })
+
+  async function submit(e) {
+    e.preventDefault()
+    if (!form.document.trim()) { setError('El documento es obligatorio'); return }
+    setSaving(true); setError(null)
+    try {
+      await api.patch(`/contacts/${contact.id}`, {
+        document:   form.document.trim(),
+        first_name: form.first_name.trim(),
+        last_name:  form.last_name.trim(),
+      })
+      onSaved()
+    } catch (err) {
+      const d = err.response?.data
+      setError(d?.error ?? d?.message ?? 'No se pudo guardar')
+    } finally { setSaving(false) }
+  }
+
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
+      <div className="w-full max-w-md overflow-hidden rounded-2xl border bg-card shadow-xl" onClick={e => e.stopPropagation()}>
+        <div className="flex items-center gap-3 border-b px-6 py-4">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-jungle-green-50 text-jungle-green-600">
+            <Pencil size={18} strokeWidth={1.75} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-semibold text-foreground">Editar contacto</h2>
+            <p className="text-xs text-muted-foreground">Teléfonos y correos se editan en la ficha</p>
+          </div>
+          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Cerrar"><X size={18} /></Button>
+        </div>
+        <form onSubmit={submit} className="space-y-5 p-6">
+          {error && (
+            <div className="flex items-start gap-2 rounded-lg bg-red-100 px-4 py-3 text-sm text-red-700">
+              <AlertTriangle size={16} className="mt-0.5 shrink-0" /> <span>{error}</span>
+            </div>
+          )}
+          <div className="space-y-1.5">
+            <Label htmlFor="ec-doc" className="flex items-center gap-1.5">
+              <FileText size={14} strokeWidth={1.75} /> Documento *
+              <span className="font-normal text-muted-foreground">(DNI / RUC — identidad)</span>
+            </Label>
+            <Input id="ec-doc" {...field('document')} className={inputCls} required autoFocus />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="ec-first">Nombre</Label>
+              <Input id="ec-first" {...field('first_name')} className={inputCls} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="ec-last">Apellido</Label>
+              <Input id="ec-last" {...field('last_name')} className={inputCls} />
+            </div>
+          </div>
+          <div className="flex gap-3 pt-1">
+            <Button type="submit" disabled={saving} className="flex-1">
+              {saving ? <><Loader2 size={16} className="animate-spin" /> Guardando...</> : 'Guardar cambios'}
+            </Button>
+            <Button type="button" variant="outline" onClick={onClose} className="flex-1">Cancelar</Button>
+          </div>
+        </form>
+      </div>
+    </div>,
+    document.body,
   )
 }
 
@@ -865,6 +976,7 @@ export default function Contact360Page() {
   const [filter, setFilter]       = useState('all')
   const [selected, setSelected]   = useState(null) // { kind:'phone'|'email', value } o null = todos
   const [showSend, setShowSend]   = useState(false)
+  const [showEdit, setShowEdit]   = useState(false)
 
   function load() {
     api.get(`/contacts/${id}/360`)
@@ -920,8 +1032,8 @@ export default function Contact360Page() {
     if (!passChannel) return false
     if (selected?.kind === 'phone') {
       if (e.channel === 'email') return false
-      const num = e.direction === 'inbound' ? e.from_number : e.to_number
-      return num === selected.value
+      // El backend indica a qué teléfono del contacto pertenece cada evento.
+      return e.match_phone === selected.value
     }
     if (selected?.kind === 'email') {
       return e.channel === 'email' && e.email === selected.value
@@ -982,9 +1094,14 @@ export default function Contact360Page() {
                 : <span className="inline-flex items-center gap-1 rounded-full bg-jungle-green-50 px-2.5 py-1 text-xs font-medium text-jungle-green-700"><CheckCircle size={11} /> Suscrito</span>}
             </div>
           </div>
-          <Button onClick={() => setShowSend(true)} size="lg" className="shrink-0">
-            <Send size={16} /> Enviar mensaje
-          </Button>
+          <div className="flex shrink-0 gap-2">
+            <Button variant="outline" size="lg" onClick={() => setShowEdit(true)}>
+              <Pencil size={16} /> Editar
+            </Button>
+            <Button onClick={() => setShowSend(true)} size="lg">
+              <Send size={16} /> Enviar mensaje
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -1082,6 +1199,7 @@ export default function Contact360Page() {
       </div>
 
       {showSend && <SendModal contact={contact} onClose={() => setShowSend(false)} onSent={load} />}
+      {showEdit && <EditContactModal contact={contact} onClose={() => setShowEdit(false)} onSaved={() => { setShowEdit(false); load() }} />}
     </div>
   )
 }

@@ -1,7 +1,7 @@
 'use client'
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { Mail, Lock, Eye, EyeOff, Box, CheckCircle2, Loader2, AlertCircle } from 'lucide-react'
+import { User, Lock, Eye, EyeOff, Box, CheckCircle2, Loader2, AlertCircle } from 'lucide-react'
 import api from '../../../lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -17,7 +17,7 @@ const VENTAJAS = [
 ]
 
 function Logo({ tono = 'oscuro' }) {
-  const cuadro = tono === 'oscuro' ? 'bg-white/10 text-white' : 'bg-jungle-green-600 text-white'
+  const cuadro = tono === 'oscuro' ? 'bg-white/10 text-white' : 'bg-navy-600 text-white'
   const titulo = tono === 'oscuro' ? 'text-white' : 'text-foreground'
   const sub = tono === 'oscuro' ? 'text-white/60' : 'text-muted-foreground'
   return (
@@ -35,7 +35,7 @@ function Logo({ tono = 'oscuro' }) {
 
 export default function LoginPage() {
   const router = useRouter()
-  const [form, setForm] = useState({ email: '', password: '' })
+  const [form, setForm] = useState({ username: '', password: '' })
   const [remember, setRemember] = useState(true)
   const [showPass, setShowPass] = useState(false)
   const [showHint, setShowHint] = useState(false)
@@ -45,6 +45,8 @@ export default function LoginPage() {
   async function handleSubmit(e) {
     e.preventDefault()
     setError('')
+    if (!form.username.trim()) return setError('Ingresa tu usuario')
+    if (!form.password)        return setError('Ingresa tu contraseña')
     setLoading(true)
     try {
       const { data } = await api.post('/auth/login', form)
@@ -73,20 +75,23 @@ export default function LoginPage() {
 
           <form onSubmit={handleSubmit} className="space-y-5" noValidate>
             <div className="space-y-2">
-              <Label htmlFor="email" className="text-sm font-medium">Usuario</Label>
+              <Label htmlFor="username" className="text-sm font-medium">Usuario</Label>
               <div className="relative">
-                <Mail aria-hidden className="pointer-events-none absolute left-4 top-1/2 h-[18px] w-[18px] -translate-y-1/2 text-muted-foreground" />
+                <User aria-hidden className="pointer-events-none absolute left-4 top-1/2 h-[18px] w-[18px] -translate-y-1/2 text-muted-foreground" />
                 <Input
-                  id="email"
-                  name="email"
-                  type="email"
+                  id="username"
+                  name="username"
+                  type="text"
                   required
-                  autoComplete="email"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   autoFocus
-                  value={form.email}
-                  onChange={e => setForm(f => ({ ...f, email: e.target.value }))}
-                  className="h-[52px] rounded-xl border-transparent bg-muted/60 pl-11 text-base shadow-none transition-colors focus-visible:border-ring focus-visible:bg-background focus-visible:ring-0"
-                  placeholder="ejemplo@kuboti.com"
+                  value={form.username}
+                  onChange={e => setForm(f => ({ ...f, username: e.target.value }))}
+                  className="h-[52px] rounded-xl border-transparent bg-muted/60 pl-11 text-base shadow-none transition-colors focus-visible:border-navy-400 focus-visible:bg-background focus-visible:ring-0"
+                  placeholder="tu.usuario"
                 />
               </div>
             </div>
@@ -103,7 +108,7 @@ export default function LoginPage() {
                   autoComplete="current-password"
                   value={form.password}
                   onChange={e => setForm(f => ({ ...f, password: e.target.value }))}
-                  className="h-[52px] rounded-xl border-transparent bg-muted/60 pl-11 pr-11 text-base shadow-none transition-colors focus-visible:border-ring focus-visible:bg-background focus-visible:ring-0"
+                  className="h-[52px] rounded-xl border-transparent bg-muted/60 pl-11 pr-11 text-base shadow-none transition-colors focus-visible:border-navy-400 focus-visible:bg-background focus-visible:ring-0"
                   placeholder="••••••••"
                 />
                 <button
@@ -119,13 +124,13 @@ export default function LoginPage() {
 
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Checkbox id="remember" checked={remember} onCheckedChange={v => setRemember(Boolean(v))} />
+                <Checkbox id="remember" className="border-navy-600 data-[state=checked]:bg-navy-600" checked={remember} onCheckedChange={v => setRemember(Boolean(v))} />
                 <Label htmlFor="remember" className="cursor-pointer text-sm font-normal text-muted-foreground">Recordarme</Label>
               </div>
               <button
                 type="button"
                 onClick={() => setShowHint(h => !h)}
-                className="text-sm font-medium text-primary transition-colors hover:text-jungle-green-700"
+                className="text-sm font-medium text-navy-600 transition-colors hover:text-navy-700"
               >
                 ¿Olvidaste tu contraseña?
               </button>
@@ -144,7 +149,7 @@ export default function LoginPage() {
               </div>
             )}
 
-            <Button type="submit" disabled={loading} className="h-[52px] w-full rounded-xl text-base font-semibold">
+            <Button type="submit" disabled={loading} className="h-[52px] w-full rounded-xl bg-navy-600 text-base font-semibold text-white hover:bg-navy-700">
               {loading ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -164,12 +169,12 @@ export default function LoginPage() {
 
       {/* Panel de marca (solo desktop) */}
       <aside className="hidden p-4 lg:block lg:p-6">
-        <div className="relative flex h-full flex-col justify-between overflow-hidden rounded-[2rem] bg-gradient-to-br from-jungle-green-800 to-jungle-green-950 p-10 text-white xl:p-14">
+        <div className="relative flex h-full flex-col justify-between overflow-hidden rounded-[2rem] bg-gradient-to-br from-navy-700 to-navy-900 p-10 text-white xl:p-14">
           {/* Cubos decorativos */}
           <Box aria-hidden className="pointer-events-none absolute right-16 top-28 h-20 w-20 rotate-12 text-white/[0.06]" />
           <Box aria-hidden className="pointer-events-none absolute -bottom-4 right-24 h-28 w-28 -rotate-12 text-white/[0.05]" />
           <Box aria-hidden className="pointer-events-none absolute left-10 top-1/2 h-12 w-12 rotate-6 text-white/[0.06]" />
-          <div aria-hidden className="pointer-events-none absolute -right-20 -top-20 h-72 w-72 rounded-full bg-jungle-green-500/20 blur-3xl" />
+          <div aria-hidden className="pointer-events-none absolute -right-20 -top-20 h-72 w-72 rounded-full bg-navy-400/25 blur-3xl" />
 
           {/* Logo arriba */}
           <div className="relative flex items-center justify-end gap-2">
@@ -179,27 +184,27 @@ export default function LoginPage() {
 
           {/* Contenido */}
           <div className="relative max-w-md">
-            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-jungle-green-200/70">
+            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-navy-200/80">
               Orquestador de campañas
             </p>
             <h2 className="mt-5 text-balance text-4xl font-bold leading-[1.1] tracking-tight xl:text-5xl">
               Un panel para todos tus envíos.
             </h2>
-            <p className="mt-5 max-w-sm text-pretty text-[15px] leading-relaxed text-jungle-green-100/80">
+            <p className="mt-5 max-w-sm text-pretty text-[15px] leading-relaxed text-navy-100/80">
               Coordina WhatsApp, email y SMS, programa campañas y mide resultados sin cambiar de herramienta.
             </p>
 
             <ul className="mt-10 space-y-3.5">
               {VENTAJAS.map(v => (
                 <li key={v} className="flex items-center gap-3">
-                  <CheckCircle2 className="h-5 w-5 shrink-0 text-jungle-green-300" />
-                  <span className="text-[15px] text-jungle-green-50/90">{v}</span>
+                  <CheckCircle2 className="h-5 w-5 shrink-0 text-navy-300" />
+                  <span className="text-[15px] text-navy-50/90">{v}</span>
                 </li>
               ))}
             </ul>
           </div>
 
-          <p className="relative text-sm text-jungle-green-100/50">
+          <p className="relative text-sm text-navy-100/50">
             © 2026 Kubo. Todos los derechos reservados.
           </p>
         </div>

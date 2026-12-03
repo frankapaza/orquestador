@@ -10,6 +10,21 @@ module.exports = {
   			sm: 'calc(var(--radius) - 4px)'
   		},
   		colors: {
+  			// Paleta "navy" del menú lateral (casi negro azulado + acentos índigo).
+  			// Nombre propio para no pisar el 'indigo' por defecto de Tailwind.
+  			navy: {
+  				'50': '#f2f2fd',
+  				'100': '#e4e4fa',
+  				'200': '#c2c5f5',
+  				'300': '#8d94ec',
+  				'400': '#505de0',
+  				'500': '#2a39cd',
+  				'600': '#1b24ae',
+  				'700': '#171c8d',
+  				'800': '#171c75',
+  				'900': '#181a62',
+  				'950': '#010104',
+  			},
   			// Paleta de marca "calypso". 'jungle-green' queda como alias para que TODO
   			// lo existente se recolore sin tocar cada clase. Usar 'calypso-*' en código nuevo.
   			calypso: {

@@ -114,11 +114,11 @@ export default function DashboardLayout({ children }) {
   const sidebarProps = { sections: visibleSections, isActive, user, isAdmin, isMember, pathname }
 
   return (
-    <div className="flex h-screen overflow-hidden bg-background">
+    <div className="flex h-screen overflow-hidden bg-slate-100">
       {/* Sidebar desktop */}
       <aside
         className={cn(
-          'relative hidden shrink-0 border-r border-jungle-green-100 sidebar-transition lg:block',
+          'relative hidden shrink-0 border-r border-navy-200 sidebar-transition lg:block',
           collapsed ? 'w-[76px]' : 'w-64',
         )}
       >
@@ -144,7 +144,7 @@ export default function DashboardLayout({ children }) {
       {/* Columna principal */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Topbar */}
-        <header className="flex h-16 shrink-0 items-center gap-3 border-b bg-background px-4 sm:px-6">
+        <header className="flex h-16 shrink-0 items-center gap-3 border-b border-slate-200/80 bg-slate-100 px-4 sm:px-6">
           <button
             onClick={() => setMobileOpen(true)}
             aria-label="Abrir menú"
@@ -191,7 +191,7 @@ export default function DashboardLayout({ children }) {
         </header>
 
         {/* Contenido */}
-        <main className="scrollbar-thin min-h-0 flex-1 overflow-auto bg-muted/40 p-4 sm:p-6">
+        <main className="scrollbar-thin min-h-0 flex-1 overflow-auto bg-slate-100 p-4 sm:p-6">
           {children}
         </main>
       </div>

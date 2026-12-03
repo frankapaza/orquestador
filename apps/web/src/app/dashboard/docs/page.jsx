@@ -15,9 +15,9 @@ const SECTIONS = [
     endpoints: [
       { method: 'POST', path: '/auth/login', title: 'Login — obtener token',
         description: 'Devuelve el JWT. Guárdalo y úsalo en el header de cada petición.',
-        body: { email: 'admin@kubo.com', password: 'Admin123!' },
-        response: { token: 'eyJhbGci...', client: { id: '...', name: 'Admin', email: 'admin@kubo.com', role: 'owner' } },
-        note: 'El token expira en 7 días. Renueva llamando a este endpoint nuevamente.' },
+        body: { username: 'admin', password: 'Admin123!' },
+        response: { token: 'eyJhbGci...', client: { id: '...', name: 'Admin', username: 'admin', email: 'admin@kubo.com', role: 'owner' } },
+        note: 'Se entra con el usuario. Por compatibilidad también acepta { email, password }. El token expira en 7 días; renueva llamando a este endpoint nuevamente.' },
       { method: 'GET', path: '/auth/me', title: 'Perfil del usuario autenticado',
         description: 'Devuelve nombre, email, rol y, si es asesor, su member_id.',
         response: { id: '...', name: 'Admin', email: 'admin@kubo.com', role: 'owner', member_id: null, is_admin: true } },

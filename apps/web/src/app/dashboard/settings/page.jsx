@@ -77,13 +77,14 @@ function Avatar({ name, className }) {
 
 // ── Perfil ────────────────────────────────────────────────────────────────────
 function ProfileTab({ user, onUpdated }) {
-  const [form, setForm] = useState({ name: user?.name ?? '', email: user?.email ?? '' })
+  const [form, setForm] = useState({ name: user?.name ?? '', email: user?.email ?? '', username: user?.username ?? '' })
   const [pass, setPass] = useState({ current: '', new_pass: '', confirm: '' })
   const [loading, setLoading] = useState(false)
   const [passLoading, setPassLoading] = useState(false)
   const [msg, setMsg] = useState(null)
   const [passMsg, setPassMsg] = useState(null)
-  useEffect(() => { if (user) setForm({ name: user.name, email: user.email }) }, [user])
+  useEffect(() => { if (user) setForm({ name: user.name, email: user.email, username: user.username ?? '' }) }, [user])
+  const esAsesor = !!user?.member_id
 
   async function saveProfile(e) {
     e.preventDefault(); setLoading(true); setMsg(null)
@@ -105,7 +106,7 @@ function ProfileTab({ user, onUpdated }) {
           <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-jungle-green-600 text-lg font-semibold text-white">{(user?.name ?? '?').charAt(0).toUpperCase()}</span>
           <div>
             <p className="text-sm font-semibold text-foreground">{user?.name}</p>
-            <p className="text-xs text-muted-foreground">{user?.email}</p>
+            <p className="text-xs text-muted-foreground">{user?.username ? `@${user.username} · ` : ''}{user?.email}</p>
           </div>
         </div>
         <span className="inline-flex shrink-0 rounded-full bg-jungle-green-600 px-2.5 py-1 text-xs font-medium capitalize text-white">
@@ -113,16 +114,27 @@ function ProfileTab({ user, onUpdated }) {
         </span>
       </div>
 
-      <SectionCard title="Datos personales" description="Actualiza tu nombre y correo de acceso.">
+      {esAsesor ? (
+        <SectionCard title="Datos de acceso" description="Tu usuario y datos los gestiona el administrador.">
+          <div className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-3">
+            <div><p className="text-xs text-muted-foreground">Nombre</p><p className="font-medium text-foreground">{user?.name}</p></div>
+            <div><p className="text-xs text-muted-foreground">Usuario</p><p className="font-medium text-foreground">{user?.username}</p></div>
+            <div className="min-w-0"><p className="text-xs text-muted-foreground">Email</p><p className="truncate font-medium text-foreground">{user?.email}</p></div>
+          </div>
+        </SectionCard>
+      ) : (
+      <SectionCard title="Datos personales" description="Actualiza tu nombre, usuario de acceso y correo.">
         <form onSubmit={saveProfile} className="space-y-5">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <Field label="Nombre"><Input className={INPUT_CLASS} value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} required /></Field>
+            <Field label="Usuario (para iniciar sesión)"><Input className={INPUT_CLASS} value={form.username} onChange={e => setForm(f => ({ ...f, username: e.target.value.toLowerCase().replace(/\s/g, '') }))} required minLength={3} maxLength={30} autoCapitalize="none" spellCheck={false} /></Field>
             <Field label="Email"><Input className={INPUT_CLASS} type="email" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} required /></Field>
           </div>
           <Notice type={msg?.type} msg={msg?.text} />
           <Button type="submit" disabled={loading}>{loading ? <><Loader2 size={16} className="animate-spin" /> Guardando...</> : <><Save size={16} /> Guardar cambios</>}</Button>
         </form>
       </SectionCard>
+      )}
 
       <SectionCard title="Cambiar contraseña" description="Usa una clave de al menos 8 caracteres.">
         <form onSubmit={changePassword} className="space-y-5">
@@ -141,7 +153,8 @@ function ProfileTab({ user, onUpdated }) {
 
 // ── Modal: agregar miembro ────────────────────────────────────────────────────
 function AddMemberModal({ onClose, onSaved }) {
-  const [form, setForm] = useState({ name: '', email: '', password: '', role: 'asesor' })
+  const [form, setForm] = useState({ name: '', username: '', email: '', password: '', role: 'asesor' })
+  const [userTocado, setUserTocado] = useState(false) // si no lo escribió, se sugiere desde el correo
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
 
@@ -158,11 +171,20 @@ function AddMemberModal({ onClose, onSaved }) {
       <form onSubmit={submit} className="space-y-5 p-6">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field label="Nombre completo"><Input className={INPUT_CLASS} value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} required placeholder="María López" /></Field>
-          <Field label="Email"><Input className={INPUT_CLASS} type="email" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} required placeholder="maria@empresa.com" /></Field>
+          <Field label="Email"><Input className={INPUT_CLASS} type="email" value={form.email}
+            onChange={e => { const email = e.target.value; setForm(f => ({ ...f, email, username: userTocado ? f.username : sugerirUsuario(email) })) }}
+            required placeholder="maria@empresa.com" /></Field>
         </div>
-        <Field label="Contraseña temporal (mín. 8 caracteres)">
-          <Input className={INPUT_CLASS} type="password" value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))} required minLength={8} placeholder="El miembro podrá cambiarla luego" />
-        </Field>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Field label="Usuario (para iniciar sesión)">
+            <Input className={INPUT_CLASS} value={form.username}
+              onChange={e => { setUserTocado(true); setForm(f => ({ ...f, username: e.target.value.toLowerCase().replace(/\s/g, '') })) }}
+              required minLength={3} maxLength={30} autoCapitalize="none" spellCheck={false} placeholder="maria.lopez" />
+          </Field>
+          <Field label="Contraseña temporal (mín. 8 caracteres)">
+            <Input className={INPUT_CLASS} type="password" value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))} required minLength={8} placeholder="Podrá cambiarla luego" />
+          </Field>
+        </div>
 
         <div className="space-y-2">
           <Label className="text-muted-foreground">Rol</Label>
@@ -207,7 +229,7 @@ function TeamTab() {
   const [msg, setMsg] = useState(null)
   const [showForm, setShowForm] = useState(false)
 
-  async function load() { const { data } = await api.get('/settings/team'); setMembers(data) }
+  async function load() { try { const { data } = await api.get('/settings/team'); setMembers(data) } catch { /* API no disponible */ } }
   useEffect(() => { load() }, [])
 
   async function toggleMember(id, is_active) { await api.patch(`/settings/team/${id}`, { is_active }); load() }
@@ -230,8 +252,13 @@ function TeamTab() {
                   <p className="truncate text-sm font-medium text-foreground">{m.name}</p>
                   {m.is_owner && <span className="shrink-0 rounded-full bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700">Tú</span>}
                   {!m.is_active && <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">Suspendido</span>}
+                  {(m.vinculos ?? []).map(v => (
+                    <span key={v.canal} title="Vinculado desde un sistema integrado" className="shrink-0 rounded-full bg-navy-100 px-1.5 py-0.5 text-[10px] font-semibold text-navy-700">
+                      {v.canal === 'sms' ? 'SMS' : 'WhatsApp'}: {v.usuario}
+                    </span>
+                  ))}
                 </div>
-                <p className="truncate text-xs text-muted-foreground">{m.email}</p>
+                <p className="truncate text-xs text-muted-foreground">{m.username && <span className="font-medium text-foreground/70">@{m.username}</span>}{m.username && ' · '}{m.email}</p>
               </div>
               <RoleChip role={m.role} />
               {m.is_owner ? (
@@ -283,20 +310,27 @@ function TeamTab() {
 }
 
 // ── API Keys ──────────────────────────────────────────────────────────────────
+// URL de la API que debe registrar el sistema que se integra.
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001/api/v1'
+const TIPOS_API_KEY = [
+  { value: 'full',        label: 'Acceso completo',  description: 'Para tus sistemas: campañas, contactos, envíos y toda la API.' },
+  { value: 'integracion', label: 'Integración', description: 'Para conectar otros sistemas. Solo tiene acceso a lo que la integración necesita.' },
+]
+
 function ApiKeysTab() {
   const [keys, setKeys] = useState([])
   const [newKey, setNewKey] = useState(null)
-  const [form, setForm] = useState({ name: '' })
+  const [form, setForm] = useState({ name: '', scope: 'full' })
   const [loading, setLoading] = useState(false)
   const [copied, setCopied] = useState(false)
   const [msg, setMsg] = useState(null)
 
-  async function load() { const { data } = await api.get('/settings/api-keys'); setKeys(data) }
+  async function load() { try { const { data } = await api.get('/settings/api-keys'); setKeys(data) } catch { /* API no disponible */ } }
   useEffect(() => { load() }, [])
 
   async function createKey(e) {
     e.preventDefault(); setLoading(true); setMsg(null)
-    try { const { data } = await api.post('/settings/api-keys', { name: form.name }); setNewKey(data); setForm({ name: '' }); load() }
+    try { const { data } = await api.post('/settings/api-keys', form); setNewKey(data); setForm({ name: '', scope: 'full' }); load() }
     catch (err) { setMsg({ type: 'err', text: err.response?.data?.error ?? 'Error al crear API Key' }) } finally { setLoading(false) }
   }
   async function revokeKey(id, name) { if (!confirm(`¿Revocar la API Key "${name}"? Los sistemas que la usen perderán acceso.`)) return; await api.delete(`/settings/api-keys/${id}`); load() }
@@ -311,14 +345,36 @@ function ApiKeysTab() {
             <span>{newKey.raw_key}</span>
             <Button size="sm" className="shrink-0" onClick={() => copyKey(newKey.raw_key)}>{copied ? <><Check size={14} /> Copiado</> : <><Copy size={14} /> Copiar</>}</Button>
           </div>
+          {newKey.scope === 'integracion' && (
+            <div className="space-y-1.5 rounded-lg border border-jungle-green-200 bg-card px-4 py-3 text-sm text-foreground">
+              <p className="font-semibold">Regístrala en el sistema que vas a conectar:</p>
+              <p className="break-all"><span className="text-muted-foreground">URL de la API:</span> <code className="font-mono">{API_URL}</code></p>
+              <p><span className="text-muted-foreground">API key:</span> la clave de arriba</p>
+            </div>
+          )}
           <Button variant="ghost" size="sm" className="text-jungle-green-700 hover:text-jungle-green-800" onClick={() => setNewKey(null)}>Ya la guardé, cerrar</Button>
         </div>
       )}
 
-      <SectionCard title="Generar nueva API Key" description="Para acceso programático a la API de Kubo.">
+      <SectionCard title="Generar nueva API Key" description="Para acceso programático a la API de Kubo o para integrar otros sistemas.">
         <form onSubmit={createKey} className="space-y-3">
+          <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Tipo de API Key">
+            {TIPOS_API_KEY.map(t => {
+              const activo = form.scope === t.value
+              return (
+                <button key={t.value} type="button" role="radio" aria-checked={activo}
+                  onClick={() => setForm(f => ({ ...f, scope: t.value }))}
+                  className={cn('rounded-xl border px-4 py-3 text-left transition-colors',
+                    activo ? 'border-navy-400 bg-navy-50 ring-1 ring-navy-400' : 'hover:bg-muted/50')}>
+                  <span className="block text-sm font-semibold text-foreground">{t.label}</span>
+                  <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">{t.description}</span>
+                </button>
+              )
+            })}
+          </div>
           <div className="flex flex-col gap-3 sm:flex-row">
-            <Input className={`${INPUT_CLASS} flex-1`} value={form.name} onChange={e => setForm({ name: e.target.value })} required placeholder="Ej: Mi CRM, App interna..." />
+            <Input className={`${INPUT_CLASS} flex-1`} value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} required
+              placeholder={form.scope === 'integracion' ? 'Ej: Sistema de seguridad' : 'Ej: Mi CRM, App interna...'} />
             <Button type="submit" disabled={loading} className="h-[52px] shrink-0 rounded-xl">{loading ? <><Loader2 size={16} className="animate-spin" /> Generando...</> : <><Plus size={16} /> Crear</>}</Button>
           </div>
           <Notice type={msg?.type} msg={msg?.text} />
@@ -336,7 +392,10 @@ function ApiKeysTab() {
                 <div className="flex min-w-0 items-center gap-3">
                   <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground"><Key size={16} /></span>
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-foreground">{k.name}</p>
+                    <p className="flex items-center gap-2 truncate text-sm font-medium text-foreground">
+                      {k.name}
+                      {k.scope === 'integracion' && <span className="shrink-0 rounded-full bg-navy-100 px-2 py-0.5 text-[10px] font-semibold text-navy-700">Integración</span>}
+                    </p>
                     <p className="font-mono text-xs text-muted-foreground">{k.key_prefix}••••••••</p>
                     <p className="mt-0.5 text-xs text-muted-foreground">Creada: {new Date(k.created_at).toLocaleDateString('es')}{k.last_used_at && ` · Último uso: ${new Date(k.last_used_at).toLocaleString('es', { dateStyle: 'short', timeStyle: 'short' })}`}</p>
                   </div>
@@ -602,7 +661,8 @@ const TAB_DESC = ['Tu cuenta y contraseña', 'Miembros y roles', 'Acceso program
 export default function SettingsPage() {
   const [tab, setTab] = useState(0)
   const [user, setUser] = useState(null)
-  async function loadUser() { const { data } = await api.get('/auth/me'); setUser(data) }
+  // Si la API no responde (p. ej. se está reiniciando), no romper la pantalla.
+  async function loadUser() { try { const { data } = await api.get('/auth/me'); setUser(data) } catch { /* se reintenta al volver a entrar */ } }
   useEffect(() => { loadUser() }, [])
 
   return (
@@ -641,4 +701,9 @@ export default function SettingsPage() {
       </div>
     </div>
   )
+}
+
+// Usuario sugerido a partir del correo (maria.lopez@empresa.com → maria.lopez).
+function sugerirUsuario(email) {
+  return String(email ?? '').split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 30)
 }

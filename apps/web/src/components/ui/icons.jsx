@@ -5,7 +5,7 @@ export {
   LayoutDashboard, ChevronLeft, ChevronRight, ChevronDown, ChevronUp,
   ArrowLeft, ArrowRight, ArrowUpRight, ArrowDownLeft, LogOut, Menu,
   // Comunicaciones
-  MessageCircle, MessageSquare, Inbox, Send, Megaphone, Mail, Bot,
+  MessageCircle, MessageSquare, Inbox, Send, Megaphone, Mail, Bot, Sparkles,
   // Canales
   Phone, PhoneCall, Smartphone, Wifi, WifiOff,
   // Acciones comunes
@@ -20,11 +20,11 @@ export {
   // Contenido
   FileText, Folder, FolderOpen, BookOpen, ClipboardList,
   // Admin / Sistema
-  Settings, Shield, Key, Lock, Unlock, Users, User, UserPlus, Server,
+  Settings, Shield, Key, Lock, Unlock, Users, User, UserPlus, UserCheck, Server,
   // Conectividad
   Globe, Link2, Webhook, Plug, Zap, Radio,
   // UI
-  QrCode, Camera, ScanLine, Image, Paperclip, Filter, Mic,
+  QrCode, Camera, ScanLine, Image, Paperclip, Filter, Mic, Video, Sticker,
   ExternalLink, Star, Bell, Calendar, Clock,
   // Canales específicos
   Hash, AtSign,

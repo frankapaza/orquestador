@@ -10,18 +10,30 @@ import { EmptyState } from '../../../components/ui/empty-state'
 import { Button } from '../../../components/ui/button'
 import { Input } from '../../../components/ui/input'
 import { Label } from '../../../components/ui/label'
-import { CountryPhoneInput, Flag, DEFAULT_COUNTRY, resolveCountry, nationalNumber } from '@/components/ui/phone-input'
-import { SelectMenu } from '@/components/ui/select-menu'
+import { CountryPhoneInput, Flag, DEFAULT_COUNTRY, resolveCountry, nationalNumber, maxDigitsFor } from '@/components/ui/phone-input'
+import { MultiSelectMenu } from '@/components/ui/select-menu'
 import {
   Smartphone, Pencil, Trash2, RefreshCw, Save, Globe, User, Plus,
   Loader2, Webhook, ChevronDown, ChevronUp, CheckCircle, XCircle, Users, X, Clock, Gauge,
+  Megaphone, MessageCircle,
 } from '../../../components/ui/icons'
 
+// Tipo de número (igual que WhatsApp): Campaña (envíos masivos) o Individual (1 a 1).
+const ROLE_OPTIONS = [
+  { value: 'campaign', label: 'Campaña',    Icon: Megaphone,     desc: 'Número dedicado a envíos masivos de campañas SMS.' },
+  { value: 'advisor',  label: 'Individual', Icon: MessageCircle, desc: 'Conversaciones 1 a 1 en el Inbox. Puede asignarse a un asesor.' },
+]
+const ROLE_META = {
+  campaign: { label: 'Campaña',    Icon: Megaphone,     badge: 'bg-violet-100 text-violet-700' },
+  advisor:  { label: 'Individual', Icon: MessageCircle, badge: 'bg-blue-100 text-blue-700' },
+}
+
 const EMPTY = {
+  role: 'campaign',
   name: '', gateway_url: '', api_key: '',
   daily_limit: 100, delay_min: 5, delay_max: 15,
   active_hours_start: '08:00', active_hours_end: '20:00',
-  assigned_member_id: null,
+  assigned_member_ids: [],
 }
 
 const GUIDE_STEPS = [
@@ -60,6 +72,46 @@ function PhoneDisplay({ phone }) {
   )
 }
 
+// Mensaje de error debajo de un campo (estilo FormControl).
+function FieldError({ msg }) {
+  if (!msg) return null
+  return (
+    <p className="flex items-start gap-1 text-xs font-medium text-red-600" role="alert">
+      <XCircle size={13} className="mt-px shrink-0" /> {msg}
+    </p>
+  )
+}
+
+// Validación de FORMATO para feedback inmediato. Las reglas de negocio (número
+// duplicado, etc.) las valida el backend y llegan en `fields` de la respuesta.
+function validarFormulario(form, phoneCountry, phoneNum) {
+  const e = {}
+  if (!form.name.trim()) e.name = 'Ingresa un nombre'
+
+  const max = maxDigitsFor(phoneCountry)
+  if (!phoneNum) e.phone_number = 'Ingresa el número de teléfono'
+  else if (phoneCountry.code === 'PE' && phoneNum.length !== 9) e.phone_number = `El número de Perú debe tener 9 dígitos (llevas ${phoneNum.length})`
+  else if (phoneCountry.code === 'PE' && !phoneNum.startsWith('9')) e.phone_number = 'Los celulares de Perú empiezan con 9'
+  else if (phoneCountry.code !== 'PE' && (phoneNum.length < 6 || phoneNum.length > max)) e.phone_number = 'Número de teléfono inválido para el país seleccionado'
+
+  const url = form.gateway_url.trim()
+  if (!url) e.gateway_url = 'Ingresa la URL del gateway'
+  else if (/\s/.test(url) || !/^(https?:\/\/)?[a-z0-9.-]+\.[a-z0-9-]+(:\d{1,5})?(\/\S*)?$|^(https?:\/\/)?(\d{1,3}\.){3}\d{1,3}(:\d{1,5})?(\/\S*)?$/i.test(url)) {
+    e.gateway_url = 'URL inválida. Ej: https://api.sms-gate.app o http://192.168.1.50:8080'
+  }
+
+  const n = k => (form[k] === '' || form[k] === null ? NaN : Number(form[k]))
+  if (!Number.isInteger(n('daily_limit')) || n('daily_limit') < 1) e.daily_limit = 'Debe ser un entero mayor a 0'
+  if (!Number.isInteger(n('delay_min')) || n('delay_min') < 0) e.delay_min = 'Debe ser un entero ≥ 0'
+  if (!Number.isInteger(n('delay_max')) || n('delay_max') < 0) e.delay_max = 'Debe ser un entero ≥ 0'
+  else if (!e.delay_min && n('delay_max') < n('delay_min')) e.delay_max = 'Debe ser ≥ al delay mínimo'
+
+  if (!form.active_hours_start) e.active_hours_start = 'Ingresa la hora de inicio'
+  if (!form.active_hours_end) e.active_hours_end = 'Ingresa la hora de fin'
+  else if (form.active_hours_start && form.active_hours_end <= form.active_hours_start) e.active_hours_end = 'Debe ser posterior a la hora de inicio'
+  return e
+}
+
 export default function SmsAccountsPage() {
   const [accounts, setAccounts]       = useState([])
   const [members, setMembers]         = useState([])
@@ -71,6 +123,7 @@ export default function SmsAccountsPage() {
   const [clearApiKey, setClearApiKey]   = useState(false)
   const [loading, setLoading]         = useState(false)
   const [error, setError]             = useState(null)
+  const [fieldErrors, setFieldErrors] = useState({})
   const [pinging, setPinging]         = useState(null)
   const [pingResult, setPingResult]   = useState({})
   const [whBusy, setWhBusy]           = useState(null)
@@ -87,6 +140,7 @@ export default function SmsAccountsPage() {
 
   function openEdit(acc) {
     setForm({
+      role:               acc.role ?? 'campaign',
       name:               acc.name,
       gateway_url:        acc.gateway_url,
       api_key:            '',
@@ -95,7 +149,7 @@ export default function SmsAccountsPage() {
       delay_max:          acc.delay_max,
       active_hours_start: acc.active_hours_start?.slice(0, 5) ?? '08:00',
       active_hours_end:   acc.active_hours_end?.slice(0, 5)   ?? '20:00',
-      assigned_member_id: acc.assigned_member_id ?? null,
+      assigned_member_ids: acc.assigned_member_ids ?? [],
     })
     const c = resolveCountry({ phone: acc.phone_number }) ?? DEFAULT_COUNTRY
     setPhoneCountry(c)
@@ -104,6 +158,7 @@ export default function SmsAccountsPage() {
     setClearApiKey(false)
     setShowForm(true)
     setError(null)
+    setFieldErrors({})
   }
 
   function closeForm() {
@@ -114,15 +169,20 @@ export default function SmsAccountsPage() {
     setPhoneNum('')
     setClearApiKey(false)
     setError(null)
+    setFieldErrors({})
   }
 
   async function submit(e) {
     e.preventDefault()
-    setLoading(true)
     setError(null)
+    const errs = validarFormulario(form, phoneCountry, phoneNum)
+    setFieldErrors(errs)
+    if (Object.keys(errs).length) return
+    setLoading(true)
     try {
       const digits = phoneNum.replace(/\D/g, '')
       const payload = {
+        role:               form.role,
         name:               form.name,
         phone_number:       `${phoneCountry.dial}${digits}`,
         gateway_url:        form.gateway_url,
@@ -135,16 +195,21 @@ export default function SmsAccountsPage() {
       }
       if (editingId) {
         await api.patch(`/sms/accounts/${editingId}`, payload)
+        // Los asesores se guardan aparte (un número puede tener varios).
+        await api.patch(`/sms/accounts/${editingId}/assign`, { member_ids: form.assigned_member_ids ?? [] })
       } else {
         await api.post('/sms/accounts', {
           ...payload,
-          assigned_member_id: form.assigned_member_id || null,
+          assigned_member_ids: form.assigned_member_ids ?? [],
         })
       }
       closeForm()
       load()
     } catch (err) {
-      setError(err.response?.data?.error ?? 'Error al guardar')
+      const d = err.response?.data
+      // Errores por campo del backend (ej. número ya registrado) → bajo cada input.
+      if (d?.fields && Object.keys(d.fields).length) setFieldErrors(d.fields)
+      else setError(d?.error ?? 'Error al guardar')
     } finally {
       setLoading(false)
     }
@@ -178,12 +243,17 @@ export default function SmsAccountsPage() {
     }
   }
 
-  async function assign(accountId, memberId) {
+  // Un número puede tener VARIOS asesores: se envía la lista completa.
+  async function assign(accountId, memberIds) {
     setAssigningId(accountId)
+    // Actualización inmediata en pantalla (el menú sigue abierto para marcar más).
+    setAccounts(prev => prev.map(a => a.id === accountId ? { ...a, assigned_member_ids: memberIds } : a))
     try {
-      await api.patch(`/sms/accounts/${accountId}/assign`, { member_id: memberId || null })
-      load()
-    } catch {}
+      await api.patch(`/sms/accounts/${accountId}/assign`, { member_ids: memberIds })
+    } catch (err) {
+      alert(err?.response?.data?.error ?? 'No se pudo guardar la asignación')
+    }
+    await load()
     setAssigningId(null)
   }
 
@@ -193,12 +263,24 @@ export default function SmsAccountsPage() {
     load()
   }
 
-  const field = k => ({ value: form[k] ?? '', onChange: e => setForm(f => ({ ...f, [k]: e.target.value })) })
+  // Al editar un campo se limpia su error (el usuario ya lo está corrigiendo).
+  const limpiarError = k => setFieldErrors(fe => {
+    if (!fe[k]) return fe
+    const { [k]: _, ...rest } = fe
+    return rest
+  })
+  const field = k => ({
+    value: form[k] ?? '',
+    onChange: e => { setForm(f => ({ ...f, [k]: e.target.value })); limpiarError(k) },
+    'aria-invalid': fieldErrors[k] ? true : undefined,
+  })
+  // Borde rojo + fondo suave cuando el campo tiene error.
+  const errCls = k => fieldErrors[k] ? 'bg-red-50/60 ring-1 ring-red-500 focus-visible:ring-1 focus-visible:ring-red-500' : ''
 
   const stats = {
     total:    accounts.length,
     online:   accounts.filter(a => a.is_online).length,
-    assigned: accounts.filter(a => a.assigned_member_id).length,
+    assigned: accounts.filter(a => a.assigned_member_ids?.length).length,
   }
 
   const inputCls = 'h-[52px] rounded-xl border-transparent bg-muted/60 text-base shadow-none transition-colors focus-visible:border-ring focus-visible:bg-background focus-visible:ring-0'
@@ -281,15 +363,44 @@ export default function SmsAccountsPage() {
               <div className="mx-6 mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
             )}
 
-            <form onSubmit={submit} className="space-y-5 overflow-y-auto p-6">
+            <form onSubmit={submit} noValidate className="space-y-5 overflow-y-auto p-6">
+              {/* Tipo de número: Campaña o Individual (igual que WhatsApp) */}
+              <div>
+                <Label className="mb-2 flex items-center text-foreground">
+                  ¿Para qué usarás este número? <HelpTooltip text="Individual: conversaciones 1 a 1 en el Inbox (asignable a un asesor). Campaña: número dedicado a envíos masivos de SMS." />
+                </Label>
+                <div className="grid grid-cols-2 gap-2">
+                  {ROLE_OPTIONS.map(r => (
+                    <button key={r.value} type="button"
+                      onClick={() => { setForm(f => ({ ...f, role: r.value })); limpiarError('role') }}
+                      className={`rounded-xl border-2 p-3 text-left transition-all ${
+                        form.role === r.value ? 'border-jungle-green-500 bg-jungle-green-50' : 'border-border bg-card hover:border-jungle-green-200'
+                      }`}>
+                      <span className={`mb-1 block ${form.role === r.value ? 'text-jungle-green-600' : 'text-muted-foreground'}`}><r.Icon size={20} strokeWidth={1.75} /></span>
+                      <p className="text-sm font-semibold text-foreground">{r.label}</p>
+                      <p className="mt-0.5 text-xs leading-tight text-muted-foreground">{r.desc}</p>
+                    </button>
+                  ))}
+                </div>
+                <FieldError msg={fieldErrors.role} />
+              </div>
+
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <Label className="flex items-center text-foreground">Nombre descriptivo <HelpTooltip text="Nombre interno. Ej: 'Celular corporativo 1' o 'Asesor María'" /></Label>
-                  <Input {...field('name')} required placeholder="Ej: Celular corporativo 1" className={inputCls} />
+                  <Input {...field('name')} maxLength={80} placeholder="Ej: Celular corporativo 1" className={`${inputCls} ${errCls('name')}`} />
+                  <FieldError msg={fieldErrors.name} />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="flex items-center text-foreground">Número de teléfono <HelpTooltip text="El número de la SIM. Selecciona el país y escribe el número sin el código." /></Label>
-                  <CountryPhoneInput country={phoneCountry} setCountry={setPhoneCountry} number={phoneNum} setNumber={setPhoneNum} placeholder="911 123 456" />
+                  <Label className="flex items-center text-foreground">Número de teléfono <HelpTooltip text="El número de la SIM. Selecciona el país y escribe solo los dígitos, sin el código. Perú: 9 dígitos." /></Label>
+                  <CountryPhoneInput
+                    country={phoneCountry}
+                    setCountry={c => { setPhoneCountry(c); limpiarError('phone_number') }}
+                    number={phoneNum}
+                    setNumber={v => { setPhoneNum(v); limpiarError('phone_number') }}
+                    invalid={!!fieldErrors.phone_number}
+                    placeholder={phoneCountry.code === 'PE' ? '911123456' : 'Solo dígitos'} />
+                  <FieldError msg={fieldErrors.phone_number} />
                 </div>
               </div>
 
@@ -297,8 +408,10 @@ export default function SmsAccountsPage() {
                 <Label className="flex items-center text-foreground">URL del gateway <HelpTooltip text="La URL que muestra la app Android SMS Gateway. En red local usa la IP interna; para internet usa ngrok." /></Label>
                 <div className="relative">
                   <Globe className="pointer-events-none absolute left-4 top-1/2 h-[18px] w-[18px] -translate-y-1/2 text-muted-foreground" />
-                  <Input {...field('gateway_url')} required type="url" placeholder="http://192.168.1.50:8080" className={`${inputCls} pl-11`} />
+                  <Input {...field('gateway_url')} type="text" inputMode="url" autoComplete="off" spellCheck={false}
+                    placeholder="https://api.sms-gate.app o http://192.168.1.50:8080" className={`${inputCls} pl-11 ${errCls('gateway_url')}`} />
                 </div>
+                <FieldError msg={fieldErrors.gateway_url} />
                 <p className="text-xs text-muted-foreground">
                   Para acceso externo: <span className="rounded bg-muted px-1 font-mono">ngrok http 8080</span> y copia la URL pública
                 </p>
@@ -307,7 +420,8 @@ export default function SmsAccountsPage() {
               <div className="space-y-1.5">
                 <Label className="flex items-center text-foreground">API Key <HelpTooltip text="Token/credencial de la app SMS Gate de ESE teléfono. Cada teléfono debe tener la suya (si dos cuentas comparten api_key, envían desde el mismo SIM)." /></Label>
                 <Input {...field('api_key')} type="password" disabled={clearApiKey}
-                  placeholder={editingId ? 'Vacío = mantener la actual' : 'Dejar vacío si no tiene autenticación'} className={inputCls} />
+                  placeholder={editingId ? 'Vacío = mantener la actual' : 'Nube: usuario:contraseña · vacío si no tiene autenticación'} className={`${inputCls} ${errCls('api_key')}`} />
+                <FieldError msg={fieldErrors.api_key} />
                 {editingId && (
                   <label className="flex items-center gap-2 text-xs text-muted-foreground">
                     <input type="checkbox" checked={clearApiKey} onChange={e => setClearApiKey(e.target.checked)} />
@@ -321,39 +435,44 @@ export default function SmsAccountsPage() {
                 <div className="grid grid-cols-3 gap-3">
                   <div className="space-y-1.5">
                     <Label className="flex items-center text-xs text-muted-foreground">Límite diario <HelpTooltip text="Máximo de SMS por día. Depende del plan de la SIM." /></Label>
-                    <Input {...field('daily_limit')} type="number" min="1" className={inputCls} />
+                    <Input {...field('daily_limit')} type="number" min="1" step="1" className={`${inputCls} ${errCls('daily_limit')}`} />
+                    <FieldError msg={fieldErrors.daily_limit} />
                   </div>
                   <div className="space-y-1.5">
                     <Label className="flex items-center text-xs text-muted-foreground">Delay mín (seg) <HelpTooltip text="Segundos mínimos entre SMS." /></Label>
-                    <Input {...field('delay_min')} type="number" min="0" className={inputCls} />
+                    <Input {...field('delay_min')} type="number" min="0" step="1" className={`${inputCls} ${errCls('delay_min')}`} />
+                    <FieldError msg={fieldErrors.delay_min} />
                   </div>
                   <div className="space-y-1.5">
                     <Label className="flex items-center text-xs text-muted-foreground">Delay máx (seg) <HelpTooltip text="El sistema elige un valor aleatorio entre mín y máx." /></Label>
-                    <Input {...field('delay_max')} type="number" min="0" className={inputCls} />
+                    <Input {...field('delay_max')} type="number" min="0" step="1" className={`${inputCls} ${errCls('delay_max')}`} />
+                    <FieldError msg={fieldErrors.delay_max} />
                   </div>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label className="flex items-center text-xs text-muted-foreground">Hora inicio <HelpTooltip text="Solo enviará SMS a partir de esta hora." /></Label>
-                    <Input {...field('active_hours_start')} type="time" className={inputCls} />
+                    <Input {...field('active_hours_start')} type="time" className={`${inputCls} ${errCls('active_hours_start')}`} />
+                    <FieldError msg={fieldErrors.active_hours_start} />
                   </div>
                   <div className="space-y-1.5">
                     <Label className="flex items-center text-xs text-muted-foreground">Hora fin <HelpTooltip text="Hora límite para envíos." /></Label>
-                    <Input {...field('active_hours_end')} type="time" className={inputCls} />
+                    <Input {...field('active_hours_end')} type="time" className={`${inputCls} ${errCls('active_hours_end')}`} />
+                    <FieldError msg={fieldErrors.active_hours_end} />
                   </div>
                 </div>
               </div>
 
               {members.length > 0 && (
                 <div className="space-y-1.5">
-                  <Label className="flex items-center text-foreground">Asignar a asesor <HelpTooltip text="El asesor podrá ver el estado en 'Mi teléfono'. Sin asignar = solo campañas." /></Label>
-                  <select
-                    value={form.assigned_member_id ?? ''}
-                    onChange={e => setForm(f => ({ ...f, assigned_member_id: e.target.value || null }))}
-                    className={selectCls}>
-                    <option value="">Sin asignar (solo campañas)</option>
-                    {members.map(m => (<option key={m.id} value={m.id}>{m.name} ({m.email})</option>))}
-                  </select>
+                  <Label className="flex items-center text-foreground">Asignar a asesores <HelpTooltip text="Puedes elegir varios asesores: todos verán y responderán los SMS de este número en el Inbox. Sin asignar = solo el administrador." /></Label>
+                  <MultiSelectMenu
+                    value={form.assigned_member_ids ?? []}
+                    onChange={ids => setForm(f => ({ ...f, assigned_member_ids: ids }))}
+                    placeholder="Sin asignar"
+                    leadingIcon={<User size={15} className="ml-0.5 shrink-0 text-muted-foreground" />}
+                    options={members.map(m => ({ value: m.id, label: `${m.name} (${m.email})` }))}
+                  />
                 </div>
               )}
 
@@ -395,6 +514,11 @@ export default function SmsAccountsPage() {
                   </div>
                   <p className="truncate text-sm font-semibold text-foreground">{acc.name}</p>
                 </div>
+                {(() => { const rm = ROLE_META[acc.role] ?? ROLE_META.campaign; return (
+                  <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${rm.badge}`}>
+                    <rm.Icon size={10} strokeWidth={2} /> {rm.label}
+                  </span>
+                )})()}
               </div>
 
               {/* Número + estado */}
@@ -439,21 +563,20 @@ export default function SmsAccountsPage() {
               {/* Asignación */}
               <div className="mx-5 mb-4">
                 <label className="mb-1.5 flex items-center gap-1 text-xs font-medium text-muted-foreground">
-                  Asignado a <HelpTooltip text="Asesor que usa este número. Lo ve desde 'Mi teléfono'." />
+                  Asignado a <HelpTooltip text="Puedes asignar varios asesores: todos ven y responden los SMS de este número. Lo ven desde 'Mi teléfono'." />
                 </label>
-                <SelectMenu
-                  value={acc.assigned_member_id ?? ''}
-                  onChange={v => assign(acc.id, v)}
+                <MultiSelectMenu
+                  value={acc.assigned_member_ids ?? []}
+                  onChange={ids => assign(acc.id, ids)}
                   disabled={assigningId === acc.id}
                   loading={assigningId === acc.id}
                   placeholder="Sin asignar"
                   leadingIcon={
-                    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${acc.assigned_member_id ? 'bg-jungle-green-100 text-jungle-green-700' : 'bg-muted text-muted-foreground'}`}>
+                    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${acc.assigned_member_ids?.length ? 'bg-jungle-green-100 text-jungle-green-700' : 'bg-muted text-muted-foreground'}`}>
                       <User size={13} strokeWidth={2} />
                     </span>
                   }
                   options={[
-                    { value: '', label: 'Sin asignar' },
                     ...members.map(m => ({
                       value: m.id,
                       label: m.name,

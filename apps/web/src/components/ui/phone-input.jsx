@@ -96,7 +96,21 @@ export function Flag({ code, className }) {
 
 // Input de teléfono con selector de país buscable. El menú va en un portal con
 // posición fija para no recortarse dentro de modales (overflow).
-export function CountryPhoneInput({ country, setCountry, number, setNumber, placeholder = '995 241 264' }) {
+// Dígitos máximos del número nacional por país (Perú: celular de 9). Resto: 15 (E.164).
+export const PHONE_MAX_DIGITS = { PE: 9 }
+export function maxDigitsFor(country) {
+  return PHONE_MAX_DIGITS[country?.code] ?? 15
+}
+
+export function CountryPhoneInput({ country, setCountry, number, setNumber, placeholder = '995 241 264', invalid = false, id }) {
+  const maxDigits = maxDigitsFor(country)
+  // Solo dígitos: se descartan espacios, letras y símbolos (también al pegar).
+  const onNumberChange = e => setNumber(e.target.value.replace(/\D/g, '').slice(0, maxDigits))
+  // Al cambiar a un país con menos dígitos, recortar lo que sobre.
+  useEffect(() => {
+    if (number && number.length > maxDigits) setNumber(number.slice(0, maxDigits))
+  }, [maxDigits]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
   const [pos, setPos] = useState(null)
@@ -130,7 +144,10 @@ export function CountryPhoneInput({ country, setCountry, number, setNumber, plac
 
   return (
     <div ref={groupRef}
-      className="flex h-[52px] items-center overflow-hidden rounded-xl bg-muted/60 transition-colors focus-within:bg-background focus-within:ring-1 focus-within:ring-ring">
+      className={cn(
+        'flex h-[52px] items-center overflow-hidden rounded-xl bg-muted/60 transition-colors focus-within:bg-background focus-within:ring-1',
+        invalid ? 'bg-red-50/60 ring-1 ring-red-500 focus-within:ring-red-500' : 'focus-within:ring-ring',
+      )}>
       <button type="button" onClick={toggle}
         className="flex h-full items-center gap-2 px-3.5 text-sm transition-colors hover:bg-muted">
         <Flag code={country.code} />
@@ -138,7 +155,9 @@ export function CountryPhoneInput({ country, setCountry, number, setNumber, plac
         <ChevronDown size={14} className={cn('text-muted-foreground transition-transform', open && 'rotate-180')} />
       </button>
       <span className="h-7 w-px bg-border" />
-      <input type="tel" value={number} onChange={e => setNumber(e.target.value)}
+      <input id={id} type="tel" inputMode="numeric" autoComplete="tel-national"
+        value={number} onChange={onNumberChange} maxLength={maxDigits}
+        aria-invalid={invalid || undefined}
         placeholder={placeholder}
         className="h-full min-w-0 flex-1 bg-transparent px-3.5 text-base outline-none placeholder:text-muted-foreground" />
 

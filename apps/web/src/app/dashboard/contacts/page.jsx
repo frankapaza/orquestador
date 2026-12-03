@@ -397,11 +397,19 @@ function ImportModal({ list, onClose, onDone }) {
 }
 
 // ─── Modal agregar contacto individual ──────────────────────────────────────
-function AddContactModal({ list, onClose, onDone }) {
+// `initial` (opcional): { phone: '+51999111222', name: 'Juan Pérez' } para precargar
+// el formulario, p. ej. al llegar desde "Agregar a contactos" del Inbox.
+function AddContactModal({ list, onClose, onDone, initial }) {
   const EMPTY = { document: '', email: '', first_name: '', last_name: '' }
-  const [form, setForm]         = useState(EMPTY)
-  const [country, setCountry]   = useState(DEFAULT_COUNTRY)
-  const [phoneNum, setPhoneNum] = useState('')
+  const initCountry = initial?.phone ? resolveCountry({ phone: initial.phone }) : null
+  const [form, setForm] = useState(() => {
+    if (!initial?.name) return EMPTY
+    const [first, ...rest] = initial.name.trim().split(/\s+/)
+    return { ...EMPTY, first_name: first ?? '', last_name: rest.join(' ') }
+  })
+  const [country, setCountry]   = useState(initCountry ?? DEFAULT_COUNTRY)
+  const [phoneNum, setPhoneNum] = useState(() =>
+    initial?.phone ? nationalNumber(initial.phone, initCountry).replace(/\D/g, '') : '')
   const [loading, setLoading]   = useState(false)
   const [error, setError]       = useState(null)
   const [success, setSuccess]   = useState(false)
@@ -532,30 +540,36 @@ function ListDetail({ list, onChanged, onDeleteList }) {
   const [adding, setAdding]     = useState(false)
   const [importing, setImporting] = useState(false)
 
-  async function load(p = 1) {
+  // La búsqueda va al servidor: busca en TODA la lista, no solo en la página cargada.
+  async function load(p = 1, q = search) {
     setLoading(true)
     try {
-      const { data } = await api.get(`/lists/${list.id}/contacts?page=${p}&limit=20`)
+      const { data } = await api.get(`/lists/${list.id}/contacts?page=${p}&limit=20&q=${encodeURIComponent(q)}`)
       setContacts(data.contacts)
       setTotal(data.total)
       setPage(p)
     } finally { setLoading(false) }
   }
 
-  useEffect(() => { setSearch(''); load(1) }, [list.id])
+  useEffect(() => { setSearch(''); load(1, '') }, [list.id])
+  // Debounce de la búsqueda (evita una consulta por cada tecla).
+  const firstSearch = useRef(true)
+  useEffect(() => {
+    if (firstSearch.current) { firstSearch.current = false; return }
+    const t = setTimeout(() => load(1, search), 300)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [search])
 
   async function remove(contactId) {
-    if (!confirm('¿Eliminar este contacto?')) return
+    if (!confirm('¿Quitar este contacto de la lista?\n\nEl contacto no se borra: sigue en "Todos los contactos" y en sus otras listas.')) return
     await api.delete(`/lists/${list.id}/contacts/${contactId}`)
     load(page); onChanged?.()
   }
 
   function refreshAll() { load(page); onChanged?.() }
 
-  const filtered = contacts.filter(c =>
-    !search || [c.first_name, c.last_name, c.email, c.phone]
-      .some(v => v?.toLowerCase().includes(search.toLowerCase()))
-  )
+  const filtered = contacts
   const totalPages = Math.ceil(total / 20)
 
   return (
@@ -575,7 +589,7 @@ function ListDetail({ list, onChanged, onDeleteList }) {
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-4 top-1/2 h-[18px] w-[18px] -translate-y-1/2 text-muted-foreground" />
           <Input value={search} onChange={e => setSearch(e.target.value)}
-            placeholder="Buscar por nombre, email o teléfono..."
+            placeholder="Buscar en la lista por documento, nombre, teléfono o correo..."
             className={`${inputBase} pl-11`} />
         </div>
         <div className="flex gap-2">
@@ -651,7 +665,7 @@ function ListDetail({ list, onChanged, onDeleteList }) {
                           <a href={`/dashboard/contacts/${c.id}`}><Eye size={14} strokeWidth={1.75} /> 360°</a>
                         </Button>
                         <Button variant="ghost" size="icon" onClick={() => remove(c.id)}
-                          className="text-muted-foreground hover:text-red-600" aria-label="Eliminar contacto">
+                          className="text-muted-foreground hover:text-red-600" aria-label="Quitar de la lista" title="Quitar de la lista">
                           <Trash2 size={16} strokeWidth={1.75} />
                         </Button>
                       </div>
@@ -703,13 +717,13 @@ function PhoneDisplay({ p }) {
 // Hub GLOBAL de contactos: busca por documento / nombre / teléfono / correo,
 // sin depender de la lista. Cada fila es un contacto (identidad por documento);
 // al hacer clic se abre su ficha 360 con el historial unificado.
-function GlobalContacts() {
+function GlobalContacts({ prefill }) {
   const [contacts, setContacts] = useState([])
   const [total, setTotal]       = useState(0)
   const [page, setPage]         = useState(1)
   const [q, setQ]               = useState('')
   const [loading, setLoading]   = useState(true)
-  const [showAdd, setShowAdd]   = useState(false)
+  const [showAdd, setShowAdd]   = useState(!!prefill)
   const [reloadKey, setReloadKey] = useState(0)
   const LIMIT = 30
 
@@ -740,7 +754,7 @@ function GlobalContacts() {
         </div>
         <Button onClick={() => setShowAdd(true)} className="shrink-0"><UserPlus size={16} strokeWidth={1.75} /> Nuevo contacto</Button>
       </div>
-      {showAdd && <AddContactModal onClose={() => setShowAdd(false)} onDone={() => { setShowAdd(false); setReloadKey(k => k + 1) }} />}
+      {showAdd && <AddContactModal initial={prefill} onClose={() => setShowAdd(false)} onDone={() => { setShowAdd(false); setReloadKey(k => k + 1) }} />}
 
       {loading ? (
         <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
@@ -820,6 +834,15 @@ export default function ContactsPage() {
   const [newList, setNewList] = useState('')
   const [showListForm, setShowListForm] = useState(false)
   const [listSearch, setListSearch] = useState('')
+  // ?nuevo=1&telefono=...&nombre=... (desde "Agregar a contactos" del Inbox).
+  // Se lee de window.location para no exigir un Suspense por useSearchParams.
+  const [prefill, setPrefill] = useState(null)
+  useEffect(() => {
+    const sp = new URLSearchParams(window.location.search)
+    if (sp.get('nuevo') !== '1') return
+    setPrefill({ phone: sp.get('telefono') || '', name: sp.get('nombre') || '' })
+    window.history.replaceState(null, '', window.location.pathname)
+  }, [])
 
   async function load(selectId) {
     const { data } = await api.get('/lists')
@@ -841,7 +864,7 @@ export default function ContactsPage() {
   }
 
   async function deleteList(list) {
-    if (!confirm(`¿Eliminar la lista "${list.name}" y todos sus contactos?`)) return
+    if (!confirm(`¿Eliminar la lista "${list.name}"?\n\nLos contactos no se borran: siguen en "Todos los contactos" y en sus otras listas.`)) return
     await api.delete(`/lists/${list.id}`)
     if (selectedId === list.id) setSelectedId(null)
     load()
@@ -885,7 +908,7 @@ export default function ContactsPage() {
         ))}
       </div>
 
-      {view === 'all' && <GlobalContacts />}
+      {view === 'all' && <GlobalContacts key={prefill ? 'prefill' : 'base'} prefill={prefill} />}
 
       {view === 'lists' && (<>
       {/* Resumen */}
