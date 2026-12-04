@@ -31,6 +31,7 @@ async function resolverSesion(fastify, token) {
   }
   try {
     const payload = fastify.jwt.verify(token)
+    if (payload?.typ === 'embed_codigo') return null // código del chat embebido: no es sesión
     return payload?.sub ? { clientId: payload.sub, memberId: payload.member_id ?? null } : null
   } catch {
     return null

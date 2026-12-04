@@ -1,5 +1,8 @@
 import { z } from 'zod'
 import { sql } from '../../lib/db.js'
+import { env } from '../../config/env.js'
+import { canonicalPhone } from '../../lib/phone.js'
+import { firmarCodigo, CODIGO_TTL_SEGUNDOS } from '../../lib/embed-codigos.js'
 
 // Integración con otros sistemas (por ejemplo, el módulo de seguridad de Kubo).
 //
@@ -11,6 +14,8 @@ import { sql } from '../../lib/db.js'
 //   GET    /integracion/vinculos/:canal/:usuarioExterno     → a qué asesor está vinculado un usuario externo
 //   PUT    /integracion/vinculos/:canal/:usuarioExterno     → vincular (o cambiar) su asesor
 //   DELETE /integracion/vinculos/:canal/:usuarioExterno     → desvincular
+//   POST   /integracion/sesiones                            → código para abrir el chat embebido
+//   GET    /integracion/mensajes/:id?canal&usuario_externo_id → mensaje que envió su asesor (para registrarlo allá)
 //
 // El vínculo es POR CANAL: un usuario externo puede tener un asesor para WhatsApp
 // y otro para SMS. Los ACCESOS (qué números atiende cada asesor) se dan siempre
@@ -176,6 +181,91 @@ export async function integracionRoutes(fastify) {
 
     if (resultado.error) return reply.code(resultado.code).send({ error: resultado.error })
     return { vinculado: true, asesor: await asesorConVinculo(req.user.sub, canal, resultado.memberId) }
+  })
+
+  // Chat embebido: código de un solo uso (2 min) para abrir el chat del asesor
+  // vinculado a un usuario externo dentro de un iframe del otro sistema.
+  // El servidor del otro sistema lo pide con su API key y solo pasa el código
+  // al navegador: /embed/<canal>?codigo=...
+  fastify.post('/integracion/sesiones', opts, async (req, reply) => {
+    const body = z.object({
+      canal:              canalSchema,
+      usuario_externo_id: z.coerce.number({ invalid_type_error: 'El id del usuario externo debe ser un número' })
+        .int().positive('El id del usuario externo debe ser un número positivo'),
+      telefono:           z.string().trim().max(30).optional(),
+    }).parse(req.body ?? {})
+
+    let telefono = null
+    if (body.telefono) {
+      telefono = canonicalPhone(body.telefono)
+      if (!/^\+\d{8,15}$/.test(telefono)) return reply.code(400).send({ error: 'El teléfono del cliente no es válido' })
+    }
+
+    const [asesor] = await sql`
+      SELECT cm.id, cm.name, cm.email, cm.role, cm.is_active
+        FROM integracion_vinculos iv
+        JOIN client_members cm ON cm.id = iv.member_id
+       WHERE iv.client_id = ${req.user.sub} AND iv.canal = ${body.canal}
+         AND iv.usuario_externo_id = ${body.usuario_externo_id}
+    `
+    if (!asesor) {
+      return reply.code(404).send({
+        error: `El usuario no está vinculado a un asesor del orquestador para ${body.canal === 'sms' ? 'SMS' : 'WhatsApp'}.`,
+      })
+    }
+    if (!asesor.is_active) {
+      return reply.code(400).send({ error: `El asesor ${asesor.name} está desactivado en el orquestador` })
+    }
+
+    const codigo = firmarCodigo(fastify, {
+      sub: req.user.sub, member_id: asesor.id, canal: body.canal, telefono,
+    })
+    const ruta = `/embed/${body.canal}?codigo=${encodeURIComponent(codigo)}`
+    return {
+      codigo,
+      expira_en: CODIGO_TTL_SEGUNDOS,
+      ruta,
+      url: env.WEB_URL ? env.WEB_URL + ruta : null,
+      asesor: { id: asesor.id, nombre: asesor.name },
+    }
+  })
+
+  // Un mensaje que el asesor vinculado envió desde el chat embebido. El otro
+  // sistema lo pide para registrarlo de su lado (MCOB lo guarda como gestión del
+  // cliente): así no tiene que creerle al navegador qué se envió ni a quién.
+  // Solo devuelve mensajes SALIENTES de ese canal enviados por el asesor
+  // vinculado a ese usuario externo; cualquier otro caso responde 404.
+  fastify.get('/integracion/mensajes/:id', opts, async (req, reply) => {
+    const { id } = z.object({ id: z.string().uuid('El id del mensaje no es válido') }).parse(req.params)
+    const q = z.object({
+      canal:              canalSchema,
+      usuario_externo_id: z.coerce.number({ invalid_type_error: 'El id del usuario externo debe ser un número' })
+        .int().positive('El id del usuario externo debe ser un número positivo'),
+    }).parse(req.query ?? {})
+
+    const [m] = await sql`
+      SELECT m.id, m.channel, m.body, m.media_type, m.media_caption, m.status,
+             COALESCE(m.sent_at, m.created_at) AS enviado_at, c.contact_phone
+        FROM messages m
+        JOIN conversations c ON c.id = m.conversation_id
+        JOIN integracion_vinculos iv
+          ON iv.client_id = m.client_id AND iv.canal = m.channel
+         AND iv.usuario_externo_id = ${q.usuario_externo_id}
+         AND iv.member_id = m.sent_by_member_id
+       WHERE m.id = ${id} AND m.client_id = ${req.user.sub}
+         AND m.channel = ${q.canal} AND m.direction = 'outbound'
+    `
+    if (!m) return reply.code(404).send({ error: 'El mensaje no existe o no lo envió el asesor vinculado a este usuario.' })
+
+    return {
+      id:           m.id,
+      canal:        m.channel,
+      telefono:     m.contact_phone,
+      texto:        m.body ?? m.media_caption ?? null,
+      tipo_adjunto: m.media_type ?? null,
+      estado:       m.status,
+      enviado_at:   m.enviado_at,
+    }
   })
 
   // Desvincular (idempotente: si no estaba vinculado, igual responde ok).

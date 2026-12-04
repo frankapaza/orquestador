@@ -32,6 +32,7 @@ import { templatesRoutes } from './modules/templates/templates.routes.js'
 import { docsRoutes }      from './modules/docs/docs.routes.js'
 import eventsRoutes        from './modules/events/events.routes.js'
 import { integracionRoutes } from './modules/integracion/integracion.routes.js'
+import { embedRoutes }       from './modules/embed/embed.routes.js'
 import { startCampaignWorker, enqueueCampaign } from './workers/campaign.queue.js'
 import { baileysManager } from './modules/whatsapp/baileys.manager.js'
 import { imapManager } from './modules/email/imap.manager.js'
@@ -103,6 +104,7 @@ fastify.register(templatesRoutes,           { prefix: API_PREFIX })
 fastify.register(docsRoutes,               { prefix: API_PREFIX })
 fastify.register(eventsRoutes,             { prefix: API_PREFIX })
 fastify.register(integracionRoutes,        { prefix: API_PREFIX })
+fastify.register(embedRoutes,              { prefix: API_PREFIX })
 
 // Tracking, webhooks y canales entrantes (URLs públicas sin versión)
 fastify.register(trackingRoutes)

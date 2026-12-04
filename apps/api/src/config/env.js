@@ -13,6 +13,10 @@ export const env = {
 
   TRACKING_BASE_URL: process.env.TRACKING_BASE_URL ?? 'http://localhost:3001',
 
+  // URL pública del panel web (Next.js). Se usa para devolver la URL completa del
+  // chat embebido a otros sistemas (POST /integracion/sesiones). Vacío = solo la ruta.
+  WEB_URL: (process.env.WEB_URL ?? '').replace(/\/+$/, ''),
+
   SMTP_DEFAULT_HOST: process.env.SMTP_DEFAULT_HOST ?? '',
   SMTP_DEFAULT_PORT: parseInt(process.env.SMTP_DEFAULT_PORT ?? '587'),
   SMTP_DEFAULT_USER: process.env.SMTP_DEFAULT_USER ?? '',

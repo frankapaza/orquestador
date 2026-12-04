@@ -42,7 +42,12 @@ async function authPlugin(fastify) {
     try {
       await req.jwtVerify()
     } catch {
-      reply.code(401).send({ error: 'Token invalido o expirado' })
+      return reply.code(401).send({ error: 'Token invalido o expirado' })
+    }
+    // Un código de inicio del chat embebido (de un solo uso) no es una sesión:
+    // solo sirve para canjearlo en POST /embed/canje.
+    if (req.user?.typ === 'embed_codigo') {
+      return reply.code(401).send({ error: 'Token invalido o expirado' })
     }
   })
 }
