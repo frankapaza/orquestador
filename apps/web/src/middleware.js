@@ -5,6 +5,7 @@ export function middleware(request) {
   const { pathname } = request.nextUrl
 
   const isPublic = pathname.startsWith('/login') || pathname.startsWith('/track') || pathname.startsWith('/unsubscribe')
+    || pathname.startsWith('/embed') // chat dentro de otro sistema: se autentica con su código
 
   if (!isPublic && !token) {
     return NextResponse.redirect(new URL('/login', request.url))

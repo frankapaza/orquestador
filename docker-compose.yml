@@ -12,7 +12,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - '5433:5432'
+      - '127.0.0.1:5433:5432'   # solo local: no exponer Postgres a internet
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U kubo -d kubo_orquestador']
       interval: 10s
@@ -27,7 +27,7 @@ services:
     volumes:
       - redis_data:/data
     ports:
-      - '6380:6379'
+      - '127.0.0.1:6380:6379'   # solo local: Redis no tiene contraseña
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 10s
@@ -61,6 +61,7 @@ services:
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:3002/api/v1}
+        EMBED_FRAME_ANCESTORS: ${EMBED_FRAME_ANCESTORS:-}
     container_name: kubo_web
     restart: unless-stopped
     ports:
