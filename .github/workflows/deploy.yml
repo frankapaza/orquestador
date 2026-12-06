@@ -21,6 +21,18 @@ jobs:
             echo "→ Pulling latest code..."
             git pull origin main
 
+            echo "→ Configurando el chat embebido para sistemas externos (MCOB)..."
+            # WEB_URL: dirección pública de la web del Orquestador (arma la URL del chat).
+            # EMBED_FRAME_ANCESTORS: sistemas que pueden mostrar el chat en un iframe,
+            # separados por coma. Si cambia el dominio de MCOB, se cambia aquí.
+            poner_env() {
+              touch .env
+              [ -n "$(tail -c1 .env)" ] && echo >> .env
+              if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else echo "$1=$2" >> .env; fi
+            }
+            poner_env WEB_URL "https://orquestador.kuboti.com"
+            poner_env EMBED_FRAME_ANCESTORS "http://74.50.126.172,http://localhost:*"
+
             echo "→ Limpiando contenedores de despliegues interrumpidos..."
             # Al recrear, docker compose renombra el contenedor viejo a "<hash>_kubo_x"
             # antes de borrarlo. Si eso queda a medias, el siguiente deploy falla con
