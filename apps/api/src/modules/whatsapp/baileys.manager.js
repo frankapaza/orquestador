@@ -378,6 +378,14 @@ class BaileysManager {
         // Difusiones/estados y newsletters/canales fuera (no son conversaciones).
         if (isJidBroadcast(remoteJid) || remoteJid.endsWith('@newsletter') || remoteJid.endsWith('@broadcast') || remoteJid === 'status@broadcast') continue
 
+        // Acuse de ENTREGADO (doble check gris) para quien escribió. Con markOnlineOnConnect:false
+        // Baileys solo manda el acuse "inactive" y, si el celular del número está apagado o sin
+        // internet, el cliente ve un solo check. Esto no pone el número "en línea" ni lo marca leído.
+        if (!m.key.fromMe && m.key.id && m.message) {
+          sock.sendReceipt(remoteJid, m.key.participant, [m.key.id], undefined)
+            .catch(err => console.warn(`[Baileys][${name}] no se pudo enviar el acuse de entregado:`, err?.message))
+        }
+
         const isGroup = remoteJid.endsWith('@g.us')
         let contactPhone, contactName
         if (isGroup) {
