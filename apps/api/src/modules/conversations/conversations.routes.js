@@ -626,18 +626,30 @@ export async function conversationsRoutes(fastify) {
   // del cliente lee nuestro outbound).
   fastify.post('/conversations/:id/read', { onRequest: pre }, async (req, reply) => {
     const [conv] = await sql`
-      SELECT id, client_id FROM conversations c
+      SELECT c.id, c.client_id, c.contact_phone, c.is_group, wa.instance_name, wa.provider
+      FROM conversations c
+      LEFT JOIN whatsapp_accounts wa ON wa.id = c.account_id AND c.channel = 'whatsapp'
       WHERE c.id = ${req.params.id} AND c.client_id = ${req.user.sub} ${convScope(req)}
     `
     if (!conv) return reply.code(404).send({ error: 'Conversación no encontrada' })
 
-    await sql`
+    const leidos = await sql`
       UPDATE messages SET read_at = COALESCE(read_at, now())
       WHERE conversation_id = ${conv.id}
         AND direction = 'inbound'
         AND read_at IS NULL
+      RETURNING external_id
     `
     await sql`UPDATE conversations SET unread_count = 0 WHERE id = ${conv.id}`
+
+    // Checks azules en el celular del cliente (WhatsApp por Baileys, chats 1 a 1).
+    if (conv.provider === 'baileys' && conv.instance_name && !conv.is_group) {
+      const items = leidos.filter(m => m.external_id).map(m => ({ id: m.external_id, phone: conv.contact_phone }))
+      if (items.length) {
+        baileysManager.markRead(conv.instance_name, items)
+          .catch(err => req.log.warn({ err: err?.message }, '[Baileys] no se pudo enviar el acuse de leído'))
+      }
+    }
 
     bus.emit(conv.client_id, {
       type:            'conversation:read',

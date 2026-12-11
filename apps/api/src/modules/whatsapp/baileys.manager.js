@@ -137,6 +137,35 @@ class BaileysManager {
     this.warmupSentIds = new Set()
     // Caché de nombres de grupos (jid → asunto) para no pedir metadata cada vez.
     this.groupNames = new Map()
+    // Clave de WhatsApp de los mensajes recibidos ("instancia|id" → { remoteJid, participant })
+    // para enviar el acuse de LEÍDO (checks azules) cuando el asesor abre el chat.
+    this.inboundKeys = new Map()
+  }
+
+  _noteInboundKey(name, key) {
+    if (!key?.id || !key.remoteJid) return
+    this.inboundKeys.set(`${name}|${key.id}`, { remoteJid: key.remoteJid, participant: key.participant })
+    if (this.inboundKeys.size > 20000) {
+      const it = this.inboundKeys.keys()
+      for (let i = 0; i < 4000; i++) this.inboundKeys.delete(it.next().value)
+    }
+  }
+
+  // Acuse de LEÍDO (checks azules) de mensajes recibidos: items = [{ id, phone }].
+  // Si el mensaje llegó antes de reiniciar el servidor (sin clave en memoria) se usa el
+  // teléfono del contacto. Respeta la privacidad del número: si tiene desactivadas las
+  // confirmaciones de lectura, Baileys solo lo marca leído en los otros dispositivos.
+  async markRead(name, items) {
+    const s = this.sessions.get(name)
+    if (!s?.socket || s.status !== 'connected') return
+    const keys = []
+    for (const it of items) {
+      if (!it?.id) continue
+      const k = this.inboundKeys.get(`${name}|${it.id}`)
+      if (k) keys.push({ remoteJid: k.remoteJid, id: it.id, participant: k.participant, fromMe: false })
+      else if (it.phone) keys.push({ remoteJid: this.toJid(it.phone), id: it.id, fromMe: false })
+    }
+    if (keys.length) await s.socket.readMessages(keys)
   }
 
   // Nombre (asunto) de un grupo, cacheado. Fallback si WhatsApp no lo da.
@@ -384,6 +413,7 @@ class BaileysManager {
         if (!m.key.fromMe && m.key.id && m.message) {
           sock.sendReceipt(remoteJid, m.key.participant, [m.key.id], undefined)
             .catch(err => console.warn(`[Baileys][${name}] no se pudo enviar el acuse de entregado:`, err?.message))
+          this._noteInboundKey(name, m.key)
         }
 
         const isGroup = remoteJid.endsWith('@g.us')
