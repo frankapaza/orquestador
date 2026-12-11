@@ -16,6 +16,7 @@ import { firmarCodigo, CODIGO_TTL_SEGUNDOS } from '../../lib/embed-codigos.js'
 //   DELETE /integracion/vinculos/:canal/:usuarioExterno     → desvincular
 //   POST   /integracion/sesiones                            → código para abrir el chat embebido
 //   GET    /integracion/mensajes/:id?canal&usuario_externo_id → mensaje que envió su asesor (para registrarlo allá)
+//   GET    /integracion/pendientes?canal&usuario_externo_id    → chats con mensajes sin leer de su asesor (campana)
 //
 // El vínculo es POR CANAL: un usuario externo puede tener un asesor para WhatsApp
 // y otro para SMS. Los ACCESOS (qué números atiende cada asesor) se dan siempre
@@ -265,6 +266,79 @@ export async function integracionRoutes(fastify) {
       tipo_adjunto: m.media_type ?? null,
       estado:       m.status,
       enviado_at:   m.enviado_at,
+    }
+  })
+
+  // Chats con mensajes SIN LEER del asesor vinculado a un usuario externo (la
+  // campana de MCOB). Mismo criterio que su Inbox: chats de sus números que están
+  // a su cargo o "Sin asignar" (los que tomó otro asesor no le avisan). Se limpian
+  // solos cuando el asesor abre el chat (unread_count vuelve a 0).
+  // Si el usuario no está vinculado responde vinculado: false (no es un error:
+  // el otro sistema pregunta cada cierto tiempo).
+  fastify.get('/integracion/pendientes', opts, async (req) => {
+    const q = z.object({
+      canal:              canalSchema,
+      usuario_externo_id: z.coerce.number({ invalid_type_error: 'El id del usuario externo debe ser un número' })
+        .int().positive('El id del usuario externo debe ser un número positivo'),
+    }).parse(req.query ?? {})
+
+    const vacio = { canal: q.canal, vinculado: false, total_chats: 0, total_mensajes: 0, chats: [] }
+    const [asesor] = await sql`
+      SELECT cm.id, cm.is_active
+        FROM integracion_vinculos iv
+        JOIN client_members cm ON cm.id = iv.member_id
+       WHERE iv.client_id = ${req.user.sub} AND iv.canal = ${q.canal}
+         AND iv.usuario_externo_id = ${q.usuario_externo_id}
+    `
+    if (!asesor || !asesor.is_active) return vacio
+
+    // Lista cerrada: el nombre de la tabla nunca sale del request.
+    const cuentas  = q.canal === 'sms' ? 'sms_accounts' : 'whatsapp_accounts'
+    const miembros = q.canal === 'sms' ? 'sms_account_members' : 'whatsapp_account_members'
+
+    const filas = await sql`
+      SELECT c.id, c.contact_phone, c.contact_name, c.unread_count, c.last_message_at,
+             a.name AS numero_nombre, a.phone_number AS numero_telefono,
+             u.body, u.media_type, u.media_caption, u.created_at AS ultimo_at,
+             count(*) OVER ()::int                  AS total_chats,
+             sum(c.unread_count) OVER ()::int       AS total_mensajes
+        FROM conversations c
+        JOIN ${sql(cuentas)} a   ON a.id = c.account_id AND a.client_id = c.client_id AND a.is_active = true
+        JOIN ${sql(miembros)} am ON am.account_id = a.id AND am.member_id = ${asesor.id}
+        LEFT JOIN LATERAL (
+          SELECT body, media_type, media_caption, created_at
+            FROM messages
+           WHERE conversation_id = c.id AND direction = 'inbound'
+           ORDER BY created_at DESC
+           LIMIT 1
+        ) u ON true
+       WHERE c.client_id = ${req.user.sub} AND c.channel = ${q.canal}
+         AND c.unread_count > 0 AND NOT c.is_group
+         AND (c.assigned_member_id IS NULL OR c.assigned_member_id = ${asesor.id})
+       ORDER BY c.last_message_at DESC NULLS LAST
+       LIMIT 50
+    `
+
+    const vistaPrevia = (f) => {
+      const texto = (f.body ?? f.media_caption ?? '').trim()
+      if (texto) return texto.length > 120 ? texto.slice(0, 117) + '...' : texto
+      return f.media_type ? `[${f.media_type}]` : ''
+    }
+
+    return {
+      canal:          q.canal,
+      vinculado:      true,
+      total_chats:    filas[0]?.total_chats ?? 0,
+      total_mensajes: filas[0]?.total_mensajes ?? 0,
+      chats: filas.map(f => ({
+        conversacion_id: f.id,
+        telefono:        f.contact_phone,
+        nombre:          f.contact_name ?? null,
+        sin_leer:        f.unread_count,
+        ultimo_at:       f.ultimo_at ?? f.last_message_at,
+        ultimo_texto:    vistaPrevia(f),
+        numero:          { nombre: f.numero_nombre, telefono: f.numero_telefono },
+      })),
     }
   })
 
