@@ -334,7 +334,9 @@ export default function EmbedChatPage() {
           const fd = new FormData()
           fd.append('file', adjunto.file, adjunto.nombre)
           const up = await api.post('/media/upload', fd, { headers: { 'Content-Type': 'multipart/form-data' } })
-          media = { media_url: up.data.url, media_type: up.data.type, media_caption: cuerpo || adjunto.nombre }
+          // Solo el texto escrito va como pie de foto; el nombre del archivo solo en documentos
+          // (WhatsApp lo muestra como nombre del archivo, no como texto).
+          media = { media_url: up.data.url, media_type: up.data.type, media_caption: cuerpo || (up.data.type === 'document' ? adjunto.nombre : undefined) }
         }
         const r = await api.post(`/conversations/${conversacion.id}/reply`, {
           body: adjunto ? undefined : cuerpo, ...media,

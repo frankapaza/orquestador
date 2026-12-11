@@ -1036,7 +1036,8 @@ export default function InboxPage() {
         const fd = new FormData()
         fd.append('file', attachPreview.file, attachPreview.filename)
         const r = await api.post('/media/upload', fd, { headers: { 'Content-Type': 'multipart/form-data' } })
-        mediaUrl = r.data.url; mediaType = r.data.type; mediaCaption = replyText.trim() || attachPreview.filename
+        // Solo el texto escrito va como pie de foto; el nombre del archivo solo en documentos.
+        mediaUrl = r.data.url; mediaType = r.data.type; mediaCaption = replyText.trim() || (r.data.type === 'document' ? attachPreview.filename : null)
         setUploading(false)
       }
       const r = await api.post(`/conversations/${selected.id}/reply`, {
